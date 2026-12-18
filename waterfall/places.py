@@ -30,6 +30,7 @@ same format, is read from the data folder as well (config.PLACES_FILE).
 from __future__ import annotations
 
 import gzip
+import hashlib
 import math
 import os
 import threading
@@ -42,6 +43,10 @@ MAX_KM = 120          # further than this from any town: say nothing rather than
 # about ten kilometres is named instead; high enough that, out in the country,
 # the village is named rather than a town an hour's drive away.
 UNKNOWN_SIZE = 300
+
+# Raise when the rule in nearest() changes, so that every name stored for the
+# albums by town is worked out again (see fingerprint).
+RULE = 1
 
 _preferred: list[tuple[float, float, str, str, float]] = []
 _lock = threading.Lock()
@@ -88,6 +93,29 @@ def _load() -> None:
                 except ValueError:
                     pass
         _grid = grid
+
+
+_fingerprint: str | None = None
+
+
+def fingerprint() -> str:
+    """Which names nearest() gives: the rule and every list it reads. The
+    index keeps each item's town with this beside it, so a new list (a
+    village added by hand, a rebuilt list of towns) or a new rule has every
+    town worked out again, and nothing in an album by town is named by an old
+    list while the item itself says another. Read once, as the lists are."""
+    global _fingerprint
+    if _fingerprint is None:
+        h = hashlib.sha256(f"{RULE} {MAX_KM} {UNKNOWN_SIZE}".encode())
+        for path in (os.path.join(_DATA, "countries.tsv"), os.path.join(_DATA, "places.tsv.gz"),
+                     os.path.join(_DATA, "places-preferred.tsv"), config.PLACES_FILE):
+            try:
+                with open(path, "rb") as f:
+                    h.update(hashlib.sha256(f.read()).digest())
+            except OSError:
+                h.update(b"none")
+        _fingerprint = h.hexdigest()[:16]
+    return _fingerprint
 
 
 def _km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:

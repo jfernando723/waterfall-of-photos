@@ -38,6 +38,10 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
     </button>
     <span id="wall-count" class="muted small"></span>
+    <!-- Only where the server has a map set up (README.md, "The map"). -->
+    <button id="open-map" class="icon" aria-label="Map" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5 9 4l6 2.5L21 4v13.5L15 20l-6-2.5L3 20z"/><path d="M9 4v13.5M15 6.5V20"/></svg>
+    </button>
     <button id="open-settings" class="icon" aria-label="Settings and admin">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>
     </button>
@@ -58,6 +62,20 @@
   <p id="wall-status" class="muted center"></p>
   <button id="upload-pill" class="upload-pill" hidden><i id="upload-pill-fill"></i><span id="upload-pill-text"></span></button>
   <div id="sentinel"></div>
+</div>
+
+<!-- The map: where the photos on the wall were taken. It lies over the wall;
+     a photo opened from it opens in the viewer, over it, and Back returns to it. -->
+<div id="map-view" hidden>
+  <div id="map"></div>
+  <button id="map-close" class="float top-left" aria-label="Back to the wall">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
+  </button>
+  <div class="map-head"><div>
+    <p class="map-name"><span id="map-realm" class="realm-tag" hidden>Hidden</span><span id="map-title"></span></p>
+    <p id="map-count" class="muted"></p>
+  </div></div>
+  <p id="map-note" class="map-note" hidden></p>
 </div>
 
 <!-- The viewer: one item per screen, swipe up for the next. Everything it

@@ -19,7 +19,7 @@
 
 services:
   waterfall:
-    image: ghcr.io/jfernando723/waterfall-of-photos:0.8.2
+    image: ghcr.io/jfernando723/waterfall-of-photos:0.9.0
     container_name: waterfall
     restart: unless-stopped
 
@@ -68,6 +68,12 @@ services:
       # name. It is how a file manager's refusal on the machine this is built
       # for was explained.
       # WATERFALL_DAV_LOG: "1"
+      # Optional. A map of where the photos were taken: the address of a map
+      # server on your own network that answers the addresses the README's
+      # "The map" lists. Waterfall relays it, so a phone asks Waterfall alone
+      # and the map server learns nothing about your photos. Without this line
+      # there is no map and no map button.
+      # WATERFALL_MAP: "http://192.168.1.20:8100"
 
     # ---- containment ----------------------------------------------------
     # The image already runs as a non-root user, so there is no `user:` line

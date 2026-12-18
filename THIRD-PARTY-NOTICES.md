@@ -14,7 +14,8 @@ or missing, please open an issue.
 |---|---|
 | **The image as a whole** | Contains programs under the GNU General Public License (ffmpeg with x264 and x265, among others). You may run it and pass it on; if you pass it on, the GPL's terms come with those parts, including saying where their source is, as below. |
 | **Waterfall's own code** | Under its own licence (`LICENSE`), which is compatible with the GPL parts it runs beside. |
-| **Place names** | From GeoNames, Creative Commons Attribution 4.0. Credit is given here, in `waterfall/data/ATTRIBUTION.txt` inside the image, and on the settings sheet in the app. |
+| **Place names** | From GeoNames, Creative Commons Attribution 4.0. Credit is given here, in `waterfall/data/ATTRIBUTION.txt` inside the image, and in the README. |
+| **The map** | Drawn by **MapLibre GL JS 6.22.0** (BSD-3-Clause), shipped as four files in `waterfall/static/vendor/maplibre/` with its `LICENSE.txt`, unmodified. The map itself (its data, lettering and symbols) is **not** in the image: it comes from the map server you set up, if any (`WATERFALL_MAP`), under that server's terms; for OpenStreetMap data, the Open Database Licence, credited on the map. |
 | **Exactly what is installed** | Every image carries two lists made while it was built: `/app/DEBIAN-PACKAGES.tsv` (each Debian package, its version, and the source package it was built from) and `/app/PYTHON-PACKAGES.txt`. Each release publishes the same two files beside the image. |
 
 ## Source code for the GPL and LGPL parts
@@ -66,6 +67,12 @@ separate programs, and loads the image libraries through Pillow.
 | waitress | Zope Public License 2.1 |
 | Pillow | MIT-CMU (also called HPND). Its wheels bundle libjpeg-turbo, libpng, libtiff, libwebp, OpenJPEG, FreeType, HarfBuzz, Raqm, Little CMS, libavif, aom, dav1d, libyuv, Brotli, bzip2, liblzma and zlib, all under permissive licences. The full texts are in the image at `pillow-<version>.dist-info/licenses/LICENSE`. |
 | pillow_heif | Its own code is BSD-3-Clause. **Its wheels are, in its authors' words, under GPLv2 "due to base library licenses"**: they bundle **libheif** (LGPL-3.0), **libde265** (LGPL-3.0) and **x265** (GPL-2.0-or-later). Waterfall only reads HEIC photos, which uses libheif and libde265; x265 is in the wheel but Waterfall never calls it. |
+
+### JavaScript, sent to the browser
+
+| Component | Licence |
+|---|---|
+| **MapLibre GL JS 6.22.0**, `waterfall/static/vendor/maplibre/`: `maplibre-gl.mjs`, `maplibre-gl-worker.mjs`, `maplibre-gl.css`, exactly as published on npm (the package checked against its published sha512; the tests pin each file's SHA-256) | **BSD-3-Clause**, © MapLibre contributors; the full text is `waterfall/static/vendor/maplibre/LICENSE.txt` beside them. Source: <https://github.com/maplibre/maplibre-gl-js/tree/v6.22.0> |
 
 ### The base image
 

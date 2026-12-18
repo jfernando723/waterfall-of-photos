@@ -62,7 +62,7 @@ import sqlite3
 import threading
 import time
 
-from . import PIPELINE, config, media
+from . import PIPELINE, config, media, places
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sections (
@@ -127,11 +127,13 @@ def connect() -> sqlite3.Connection:
         con.execute("PRAGMA synchronous=NORMAL")
         con.execute("PRAGMA foreign_keys=ON")
         con.executescript(SCHEMA)
-        for column in ("trashed INTEGER NOT NULL DEFAULT 0", "copy_bytes INTEGER"):
+        for column in ("trashed INTEGER NOT NULL DEFAULT 0", "copy_bytes INTEGER",
+                       "place TEXT", "place_v TEXT", "lat REAL", "lon REAL"):
             try:        # an index made by an earlier version gains the new columns
                 con.execute(f"ALTER TABLE items ADD COLUMN {column}")
             except sqlite3.OperationalError:
                 pass
+        con.execute("CREATE INDEX IF NOT EXISTS items_place ON items(place)")
         _local.con = con
     return con
 
@@ -822,7 +824,7 @@ def convert(row, meta: dict | None = None, progress=None) -> str:
             con.execute(
                 "UPDATE items SET status='ready', key=?, error=NULL, taken_local=?, taken_ts=?, "
                 "taken_src=?, width=?, height=?, duration=?, placeholder=?, info=?, copy_bytes=?, "
-                "trashed=? WHERE id=?",
+                "trashed=?, place_v=NULL WHERE id=?",
                 (key, done["taken_local"], done["taken_ts"], done["taken_src"], shown["width"],
                  shown["height"], done.get("duration"), shown["placeholder"], shown["info"],
                  shown["copy_bytes"], 1 if gone else 0, row["id"]))
@@ -930,22 +932,88 @@ def totals(realm: str) -> dict:
     return {"photos": row["photos"] or 0, "videos": row["videos"] or 0}
 
 
-def feed(realm: str, section_id: int | None, order: str, seed: int, offset: int,
-         limit: int, kind: str = "all", tag: str | None = None) -> list[dict]:
-    """One page of one root's feed. The root is always part of the question:
-    there is no query that mixes hidden and visible items, and a tag cannot
-    pull an item across from the other root."""
+def place_totals(realm: str, place: str) -> dict:
+    """How many photos and videos an album by town holds, on one wall."""
+    where, params = _under(config.REALMS[realm])
+    row = connect().execute(
+        "SELECT SUM(i.kind='photo') AS photos, SUM(i.kind='video') AS videos "
+        f"FROM items i JOIN sections s ON s.id=i.section_id "
+        f"WHERE i.status='ready' AND i.place = ? AND {where}", [place] + params).fetchone()
+    return {"photos": row["photos"] or 0, "videos": row["videos"] or 0}
+
+
+# What an item's stored town and position were worked out under: the lists and
+# rule (places.fingerprint) and this version of what is kept, raised when a
+# column is added (2: the position, for the map), so every item is read again once.
+_PLACE_KEEP = 2
+
+
+def place_stamp() -> str:
+    return f"{places.fingerprint()}.{_PLACE_KEEP}"
+
+
+def sync_places(limit: int = 200) -> int:
+    """Name the town of up to `limit` finished items not yet named under the
+    lists and rule in use (place_stamp), and keep it in the index with the
+    item's position, where the albums by town and the map find them. A look-up
+    takes milliseconds, a library tens of thousands of them, so the converter
+    does this a batch at a time between its other work (worker.py). An item
+    with no position, or nowhere near a listed town, is kept as having none.
+    Returns how many were named."""
     con = connect()
+    stamp = place_stamp()
+    rows = con.execute("SELECT id, info FROM items WHERE status='ready' "
+                       "AND (place_v IS NULL OR place_v != ?) LIMIT ?", (stamp, limit)).fetchall()
+    if not rows:
+        return 0
+    named: dict[tuple, str | None] = {}
+    found = []
+    for r in rows:
+        try:
+            meta = json.loads(r["info"] or "{}").get("meta") or {}
+        except ValueError:
+            meta = {}
+        lat, lon = meta.get("lat"), meta.get("lon")
+        if not (isinstance(lat, (int, float)) and isinstance(lon, (int, float))
+                and -90 <= lat <= 90 and -180 <= lon <= 180):
+            lat = lon = None
+        spot = (lat, lon)
+        if spot not in named:
+            named[spot] = places.nearest(*spot) if lat is not None else None
+        # Only if the item is as it was read: one converted again meanwhile is
+        # named on the next round, from its new details.
+        found.append((named[spot], stamp, lat, lon, r["id"], r["info"]))
+    with con:
+        done = con.executemany("UPDATE items SET place=?, place_v=?, lat=?, lon=? "
+                               "WHERE id=? AND info IS ?", found).rowcount
+    return max(0, done)
+
+
+MAX_IDS = 500                           # the most items a map's tap can open at once
+
+
+def _wall(con, realm: str, section_id: int | None, kind: str, tag: str | None,
+          place: str | None, ids: list[int] | None):
+    """The WHERE clause of one wall as it is being looked at, and its values, or None when
+    the section asked for is the other wall's. Shared by the feed and the map, so the map
+    shows exactly what the wall shows. The root is always part of it: there is no query
+    that mixes hidden and visible items, and neither a section, a tag, a town nor a list of
+    ids can pull an item across from the other root."""
     root = config.REALMS[realm]
     where, params = _under(root)
     where = "i.status='ready' AND " + where
     if kind in ("photo", "video"):
         where += " AND i.kind=?"
         params.append(kind)
-    if section_id is not None:
+    if ids is not None:
+        # The photos under one marker of the map: these, and only if they are on this wall.
+        ids = [int(i) for i in ids][:MAX_IDS]
+        where += f" AND i.id IN ({','.join('?' * len(ids)) or 'NULL'})"
+        params += ids
+    elif section_id is not None:
         sec = con.execute("SELECT path FROM sections WHERE id=?", (section_id,)).fetchone()
         if not sec or realm_of(sec["path"]) != realm:
-            return []
+            return None
         if sec["path"] == root:
             where += " AND s.path=?"           # "Unsorted": the loose files only
             params.append(root)
@@ -957,6 +1025,52 @@ def feed(realm: str, section_id: int | None, order: str, seed: int, offset: int,
     elif tag:
         where += " AND i.key IN (SELECT key FROM tags WHERE tag = ?)"
         params.append(tag)
+    elif place:
+        # An album by town: everything named for the same one, wherever it is filed.
+        where += " AND i.place = ?"
+        params.append(place)
+    return where, params
+
+
+def map_points(realm: str, section_id: int | None = None, kind: str = "all", tag: str | None = None,
+               place: str | None = None) -> dict:
+    """Every item of one wall, as it is being looked at, that has a position, for the map:
+    [id, latitude, longitude, "p" or "v", content key] and, for a photo shown by a moment of
+    its Live Photo clip, that moment's folder (kf) as a sixth; oldest first, so that an
+    item's place in the list says which of a group is the newest. Positions are the
+    index's, kept by sync_places, never read from the files here; `reading` is how many
+    items of the same wall that has not reached yet. Kept small: a phone may fetch tens
+    of thousands of these over a slow link."""
+    con = connect()
+    wall = _wall(con, realm, section_id, kind, tag, place, None)
+    if wall is None:
+        return {"points": [], "reading": 0}
+    where, params = wall
+    join = "FROM items i JOIN sections s ON s.id=i.section_id"
+    rows = con.execute(f"SELECT i.id, i.lat, i.lon, i.kind, i.key, i.info {join} "
+                       f"WHERE {where} AND i.lat IS NOT NULL ORDER BY i.taken_ts ASC, i.id ASC", params)
+    points = []
+    for r in rows:
+        point = [r["id"], round(r["lat"], 5), round(r["lon"], 5), r["kind"][0], r["key"]]
+        if r["info"] and '"kf"' in r["info"]:
+            folder = json.loads(r["info"]).get("kf")
+            if folder:
+                point.append(folder)
+        points.append(point)
+    reading = con.execute(f"SELECT COUNT(*) {join} WHERE {where} "
+                          "AND (i.place_v IS NULL OR i.place_v != ?)", params + [place_stamp()]).fetchone()[0]
+    return {"points": points, "reading": reading}
+
+
+def feed(realm: str, section_id: int | None, order: str, seed: int, offset: int,
+         limit: int, kind: str = "all", tag: str | None = None,
+         place: str | None = None, ids: list[int] | None = None) -> list[dict]:
+    """One page of one root's feed (see _wall for what can choose it)."""
+    con = connect()
+    wall = _wall(con, realm, section_id, kind, tag, place, ids)
+    if wall is None:
+        return []
+    where, params = wall
     if order == "new":
         order_sql = "i.taken_ts DESC, i.id DESC"
     elif order == "old":
@@ -1023,6 +1137,15 @@ def item(item_id: int, allow_hidden: bool) -> dict | None:
     out["section_path"] = _label(row["section_path"]) or row["section_name"]
     out.update(json.loads(row["info"] or "{}"))
     out["tags"] = tags_of(row["key"])
+    # "Town, Country", from the list of towns that ships with Waterfall: no map
+    # service is asked, and the position never leaves this machine. The name
+    # kept for the albums by town once it has been worked out, so that the
+    # album an item names is the one it is in; until then, worked out now.
+    meta = out.get("meta") or {}
+    if row["place_v"] == place_stamp():
+        out["place"] = row["place"]
+    elif "lat" in meta:
+        out["place"] = places.nearest(meta["lat"], meta["lon"])
     return out
 
 

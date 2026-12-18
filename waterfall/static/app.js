@@ -21,6 +21,9 @@
       phone can add to the library without anything else installed.
    8. Being the admin lasts only while the page is being used. Left untouched
       for half an hour, it goes back to the wall everyone sees.
+   9. Where a wall's photos were taken can be seen on a map, when the server
+      has one set up. The map shows exactly what the wall shows, and comes
+      through this page's own address, never from another site.
 */
 (() => {
   'use strict';
@@ -49,6 +52,8 @@
     realm: 'visible',
     sections: [], sectionById: new Map(), totals: { photos: 0, videos: 0 }, tags: [],
     section: null, tag: null, kind: 'all', seed: newSeed(),
+    city: null, cityTotals: null,     // an album by town (see setCity)
+    ids: null, idsAt: 0,              // the photos under one marker of the map (see openAlbum)
     items: [], more: true, loading: false, pending: null, generation: 0,
     arriving: false, turn: 0,         // a switch of wall on its way (see setRealm)
     cols: [], heights: [],
@@ -60,6 +65,10 @@
   // admin's clock, next, has to tell its moves from a person's.
   const auto = { running: false, quietUntil: 0, last: 0, shown: 0, plays: 0, done: false, doneAt: 0,
                  moving: false, userPaused: false, progressAt: 0, warmed: null, at: 0 };
+  // The map (see "map", below). Kept up here because whatever takes the wall
+  // away, or changes it, has to close the map too.
+  const atlas = { open: false, token: 0, lib: null, map: null, points: [], pins: new Map(), shown: new Set(),
+                  halo: null, place: null, back: null };
 
   // -------------------------------------------------------- link measure --
   // The phone already downloads images constantly, so it can time them
@@ -113,13 +122,14 @@
   const BUILD = document.body.dataset.build || '';
   function reloadIfStale() {
     if (!BUILD || !state.me || !state.me.build || state.me.build === BUILD) return;
-    if (up.running || state.viewing || !$('sheet').hidden) return;
+    if (up.running || state.viewing || atlas.open || !$('sheet').hidden) return;
     location.reload();
   }
   async function refreshMe() {
     const was = isAdmin();
     state.me = await (await fetch('/api/me', { credentials: 'same-origin' })).json();
     state.pipeline = state.me.pipeline;
+    $('open-map').hidden = !state.me.map;
     if (state.me.admin && !was) {
       // Newly the admin (or the page reloaded as one): the clock starts from
       // whatever the sign-in itself has left.
@@ -210,6 +220,7 @@
   function showGate() {
     unwindHistory();
     closeViewer(true);
+    closeMap();
     closeSheet();
     $('wall').hidden = true;
     $('gate').hidden = false;
@@ -285,6 +296,9 @@
   async function setRealm(realm, menuStays = false) {
     const target = realm === 'hidden' && isAdmin() ? 'hidden' : 'visible';
     const switching = target !== state.realm;
+    // A map open over the wall is closed first, and the wall it covers put back
+    // as it was, so that the place kept is the wall's and not an album's.
+    if (atlas.open) { closeViewer(true); closeMap('wall'); }
     if (switching) keepPlace();
     closeViewer(true);
     if (!menuStays || target !== realm) { unwindHistory(); closeSheet(); }
@@ -295,6 +309,7 @@
     if (place) return showPlace(place);
     state.section = null;
     state.tag = null;
+    state.city = null;
     clearWall();
     try { await loadSections(); } catch { /* the wall will say what is wrong */ }
     if (turn !== state.turn) return;        // switched again meanwhile
@@ -333,19 +348,33 @@
   function keepPlace() {
     if (state.realm === 'hidden' && !isAdmin()) return forgetHiddenPlace();
     if (state.arriving) return;             // not all here yet: what was kept before still stands
-    places[state.realm] = {
-      section: state.section, tag: state.tag, kind: state.kind, order: prefs.order, seed: state.seed,
+    places[state.realm] = wallPlace();
+    if (state.realm === 'hidden') writeHiddenPlace();
+  }
+
+  // The wall as it is now, everything showPlace needs to put it back.
+  function wallPlace() {
+    return {
+      section: state.section, tag: state.tag, city: state.city, cityTotals: state.cityTotals,
+      kind: state.kind, order: prefs.order, seed: state.seed,
       items: state.items, more: state.more, sections: state.sections, totals: state.totals, tags: state.tags,
       // Where it was: the item open in the viewer, or else the scroll position,
       // which is exact while the window is as wide (the tiles lie as they did).
       y: Math.round(window.scrollY), width: window.innerWidth,
       viewing: state.viewing, at: state.viewing ? state.current : tileNearTop() };
-    if (state.realm === 'hidden') writeHiddenPlace();
   }
 
   function writeHiddenPlace() {
     const place = places.hidden;
     if (!place) return;
+    // Where the wall was, never what was on it: a town is where hidden
+    // pictures were taken, so a Hidden album by town is kept while the page
+    // lives and not written down. Waterfall closed in one, the Hidden wall
+    // comes back from its top.
+    if (place.city) {
+      try { localStorage.removeItem(HIDDEN_PLACE); } catch { /* nothing was kept */ }
+      return;
+    }
     const { section, tag, kind, order, seed, more, y, width, viewing, at } = place;
     try {
       localStorage.setItem(HIDDEN_PLACE, JSON.stringify({
@@ -370,7 +399,8 @@
   }
 
   async function showPlace(place) {
-    Object.assign(state, { section: place.section, tag: place.tag, kind: place.kind, seed: place.seed });
+    Object.assign(state, { section: place.section, tag: place.tag, city: place.city || null,
+                           cityTotals: place.cityTotals || null, kind: place.kind, seed: place.seed });
     prefs.order = place.order;
     savePrefs();
     setPressed('order', 'order', prefs.order);
@@ -453,14 +483,9 @@
   function resetWall(kept) {
     clearWall();
     const current = state.section === null ? null : state.sectionById.get(state.section);
-    const tagged = state.tag === null ? null
-      : state.tags.find((t) => t.tag.toLowerCase() === state.tag.toLowerCase());
-    $('title-text').textContent = state.tag !== null ? '#' + state.tag : current ? current.name : 'Everything';
-    const totals = tagged ? [tagged.photos, tagged.videos]
-      : current ? [current.total_photos, current.total_videos]
-      : [state.totals.photos, state.totals.videos];
-    const shown = state.kind === 'photo' ? totals[0] : state.kind === 'video' ? totals[1] : totals[0] + totals[1];
-    $('wall-count').textContent = shown ? plural(shown, 'item') : '';
+    $('title-text').textContent = state.city !== null ? state.city
+      : state.tag !== null ? '#' + state.tag : current ? current.name : 'Everything';
+    showCount();
     if (!kept || !kept.items || (!kept.items.length && kept.more)) return loadMore();
     state.items = kept.items.slice();
     state.more = kept.more;
@@ -470,6 +495,20 @@
     // it is not reported again: asked afresh, or a page cut short never comes.
     endWatcher.unobserve($('sentinel'));
     endWatcher.observe($('sentinel'));
+  }
+
+  // How many items the wall holds, beside its title. An album by town is
+  // counted by the server with its first page (see loadMore).
+  function showCount() {
+    const current = state.section === null ? null : state.sectionById.get(state.section);
+    const tagged = state.tag === null ? null
+      : state.tags.find((t) => t.tag.toLowerCase() === state.tag.toLowerCase());
+    const totals = state.city !== null ? (state.cityTotals ? [state.cityTotals.photos, state.cityTotals.videos] : [0, 0])
+      : tagged ? [tagged.photos, tagged.videos]
+      : current ? [current.total_photos, current.total_videos]
+      : [state.totals.photos, state.totals.videos];
+    const shown = state.kind === 'photo' ? totals[0] : state.kind === 'video' ? totals[1] : totals[0] + totals[1];
+    $('wall-count').textContent = shown ? plural(shown, 'item') : '';
   }
 
   function sayWhatIsLeft() {
@@ -484,24 +523,44 @@
 
   // The next page of the feed. Asked again while one is on its way, it hands
   // back the same one rather than asking twice.
+  // What the wall shows, as the server is asked for it: its wall, and its
+  // section, tag or town, and Photos or Videos. The map asks the same.
+  function wallQuery() {
+    const query = new URLSearchParams({ realm: state.realm, kind: state.kind });
+    if (state.section !== null) query.set('section', state.section);
+    if (state.tag !== null) query.set('tag', state.tag);
+    if (state.city !== null) query.set('place', state.city);
+    return query;
+  }
+
   function loadMore(limit = 40) {
     if (state.loading) return state.pending;
     if (!state.more) return Promise.resolve();
     state.loading = true;
     const generation = state.generation;
-    const query = new URLSearchParams({
-      realm: state.realm, order: prefs.order, seed: state.seed,
-      offset: state.items.length, limit, kind: state.kind,
-    });
-    if (state.section !== null) query.set('section', state.section);
-    if (state.tag !== null) query.set('tag', state.tag);
+    let query, page = null;
+    if (state.ids) {
+      // An album from the map: the next of its photos, asked for by number, in
+      // the order they were put in. The server answers only for this wall.
+      page = state.ids.slice(state.idsAt, state.idsAt + limit);
+      query = new URLSearchParams({ realm: state.realm, kind: state.kind, ids: page.join(','),
+                                    order: prefs.order === 'old' ? 'old' : 'new', offset: 0, limit });
+    } else {
+      query = wallQuery();
+      query.set('order', prefs.order);
+      query.set('seed', state.seed);
+      query.set('offset', state.items.length);
+      query.set('limit', limit);
+    }
     state.pending = (async () => {
       try {
         const data = await api('/api/feed?' + query);
         if (generation !== state.generation) return;      // the wall was reset meanwhile
+        if (data.totals) { state.cityTotals = data.totals; showCount(); }
         const base = state.items.length;
         state.items.push(...data.items);
-        state.more = data.more;
+        if (page) { state.idsAt += page.length; state.more = state.idsAt < state.ids.length; }
+        else state.more = data.more;
         data.items.forEach((item, i) => addTile(item, base + i));
         sayWhatIsLeft();
       } catch (error) {
@@ -598,7 +657,7 @@
   function schedulePreviews() {
     clearTimeout(previewTimer);
     previewTimer = setTimeout(() => {
-      if (state.viewing || !prefs.motion || stillPreferred.matches || document.hidden) return;
+      if (state.viewing || atlas.open || !prefs.motion || stillPreferred.matches || document.hidden) return;
       for (const tile of inView) {
         if (previewing.size >= MAX_PREVIEWS) break;
         if (!previewing.has(tile) && tile.isConnected) startPreview(tile);
@@ -629,19 +688,38 @@
   function setSection(id) {
     unwindHistory();
     closeViewer(true);
+    closeMap();
     closeSheet();
     state.section = id;
     state.tag = null;
+    state.city = null;
     resetWall();
   }
   // A tag is a category too: everything carrying it, wherever it lives.
   async function setTag(tag) {
     unwindHistory();
     closeViewer(true);
+    closeMap();
     closeSheet();
     state.section = null;
     state.tag = tag;
+    state.city = null;
     try { await loadSections(); } catch { /* the wall will say what is wrong */ }
+    resetWall();
+  }
+  // An album by town (asked for): everything on this wall taken in the same
+  // town, whichever folder it is in and however far apart in time. The town
+  // is the one an item's (i) names under its name, kept in the index by the
+  // server, so the album is exactly the items that name it.
+  function setCity(city) {
+    unwindHistory();
+    closeViewer(true);
+    closeMap();
+    closeSheet();
+    state.section = null;
+    state.tag = null;
+    state.city = city;
+    state.cityTotals = null;
     resetWall();
   }
 
@@ -700,13 +778,52 @@
     return murl(item, `v/${rungs.filter((r) => r <= want).pop() || rungs[0]}.m4s`);
   }
 
+  // The deck's video players, made during a tap and used again. Every browser
+  // on an iPhone (all of them Safari's engine) lets a player start with sound
+  // only if a tap started it, or if it was made during a tap. A swipe is not a
+  // tap, and the auto-scroll's moves are nobody's, so a player made for each
+  // new video started silent whatever the sound button said, and the button
+  // went off by itself (reported, 0.8.2). So a few players are made at
+  // every tap, until there are enough, and a slide takes one and hands it back
+  // when it goes, its listeners going with it. The deck holds four videos at
+  // most. Chrome and Firefox let any player sound once the page has been
+  // tapped at all: for them nothing changes.
+  const PLAYERS = 6;
+  const players = [];                  // made during a tap, free
+  function makePlayers() {
+    while (players.length < PLAYERS) {
+      const video = document.createElement('video');
+      video.madeInTap = true;
+      players.push(video);
+    }
+  }
+  for (const type of ['touchend', 'pointerup', 'click', 'keydown']) {
+    document.addEventListener(type, makePlayers, { capture: true, passive: true });
+  }
+  function takePlayer() {
+    // The one free longest: an event the browser queued for a player just
+    // handed back (its pause, say) is then not met by the next slide's listeners.
+    const video = players.shift() || document.createElement('video');
+    video.use = new AbortController();  // ends this use's listeners when it is handed back
+    return video;
+  }
+  function giveBackPlayer(video) {
+    video.use.abort();
+    video.pause(); video.removeAttribute('src'); video.load();   // iOS keeps a decoder otherwise (it allows few)
+    letGoWhole(video);                  // a whole video held in memory goes with it
+    video.removeAttribute('poster');
+    video.remove();
+    if (video.madeInTap && players.length < PLAYERS) players.push(video);
+  }
+
   function buildSlide(index) {
     const item = state.items[index];
     const slide = el('div', 'slide');
     slide.dataset.index = index;
     if (item.ph) slide.style.backgroundImage = `url(data:image/webp;base64,${item.ph})`;
     if (item.k === 'v') {
-      const video = el('video');
+      const video = takePlayer();
+      const use = { signal: video.use.signal };
       video.playsInline = true;
       video.setAttribute('playsinline', '');
       video.muted = true;
@@ -723,21 +840,21 @@
       slide.dataset.size = size;
       const spinner = el('div', 'spinner');
       spinner.hidden = true;
-      video.addEventListener('waiting', () => { spinner.hidden = false; });
-      video.addEventListener('playing', () => { spinner.hidden = true; slide.classList.remove('is-paused'); });
+      video.addEventListener('waiting', () => { spinner.hidden = false; }, use);
+      video.addEventListener('playing', () => { spinner.hidden = true; slide.classList.remove('is-paused'); }, use);
       video.addEventListener('pause', () => {
         // A play ending under the auto-scroll is played again, or moved on
         // from, at once: no play button for that moment.
         if (index === state.current && !(auto.running && video.ended)) slide.classList.add('is-paused');
-      });
+      }, use);
       video.addEventListener('timeupdate', () => {
         if (index !== state.current) return;
         showTime(video);
         auto.progressAt = performance.now();
         autoLooped(video);
-      });
-      video.addEventListener('loadedmetadata', () => { if (index === state.current) showTime(video); });
-      video.addEventListener('ended', () => autoEnded(index, video));     // only under the auto-scroll: a play that may be its last
+      }, use);
+      video.addEventListener('loadedmetadata', () => { if (index === state.current) showTime(video); }, use);
+      video.addEventListener('ended', () => autoEnded(index, video), use);  // only under the auto-scroll: a play that may be its last
       const paused = el('div', 'paused');
       paused.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>';
       slide.append(video, spinner, paused);
@@ -772,10 +889,11 @@
     const slide = slides.get(index);
     if (!slide) return;
     // A dropped video has its source cleared first, or iOS keeps its decoder
-    // (it allows few).
+    // (it allows few). The slide's own player is kept for the next video.
+    const player = mainVideo(slide);
+    if (player) giveBackPlayer(player);
     for (const video of slide.querySelectorAll('video')) {
       video.pause(); video.removeAttribute('src'); video.load();
-      letGoWhole(video);                // a whole video held in memory goes with it
     }
     slide.remove();
     slides.delete(index);
@@ -877,22 +995,27 @@
   function playCurrent(video, slide) {
     slide.classList.remove('is-paused');
     video.muted = !state.wantSound;
+    // Refusals arrive a moment later, when this may no longer be the video on
+    // screen, and its player may be another slide's by then (see players).
+    const use = video.use;
+    const still = () => video.use === use && Number(slide.dataset.index) === state.current;
     const attempt = video.play();
     if (attempt && attempt.catch) {
       attempt.catch(() => {
+        if (!still()) return;
         // The browser refused to start with sound without a fresh tap. Start
-        // silent rather than not at all; the sound button still works.
+        // silent rather than not at all; the sound button still works, and
+        // the next video tries with sound again.
         video.muted = true;
         updateSoundIcon();
         video.play().catch(() => {
+          if (!still()) return;
           // Still refused, usually because nothing has loaded yet. Try once
           // more when it can play; if that fails too, show the play button.
           slide.classList.add('is-paused');
           video.addEventListener('canplay', () => {
-            if (Number(slide.dataset.index) === state.current && video.paused) {
-              video.play().catch(() => {});
-            }
-          }, { once: true });
+            if (still() && video.paused) video.play().catch(() => {});
+          }, { once: true, signal: use.signal });
         });
       });
     }
@@ -911,7 +1034,7 @@
     video.src = videoSource(item, choice);
     video.addEventListener('loadedmetadata', () => {
       try { video.currentTime = at; } catch { /* starts from the beginning instead */ }
-    }, { once: true });
+    }, { once: true, signal: video.use.signal });
     playCurrent(video, slide);
   }
 
@@ -1145,9 +1268,10 @@
     }
   }
 
-  // The viewer and the sheets each add a history entry, so the phone's back
-  // gesture closes them. Jumping straight to another section has to remove
-  // however many of those are stacked up, without reacting to its own unwinding.
+  // The viewer, the map and the sheets each add a history entry, so the
+  // phone's back gesture closes them. Jumping straight to another section has
+  // to remove however many of those are stacked up, without reacting to its
+  // own unwinding.
   //
   // The page puts the wall where it belongs itself (closing the viewer, or
   // bringing a wall back to its place), so the browser is asked not to move it
@@ -1157,17 +1281,22 @@
   let pushed = 0;
   let unwinding = false;
   function pushHistory() { pushed += 1; history.pushState({ waterfall: pushed }, ''); }
-  function unwindHistory() {
-    if (!pushed) return;
+  function unwindHistory() { unwindTo(0); }
+  // Back to the first `keep` entries, and then, once the browser has got
+  // there, `then`: a new entry pushed before that would be the one gone back from.
+  function unwindTo(keep, then) {
+    if (pushed <= keep) { if (then) then(); return; }
     unwinding = true;
-    history.go(-pushed);
-    pushed = 0;
+    if (then) window.addEventListener('popstate', () => setTimeout(then, 0), { once: true });
+    history.go(keep - pushed);
+    pushed = keep;
   }
   window.addEventListener('popstate', () => {
     if (unwinding) { unwinding = false; return; }
     pushed = Math.max(0, pushed - 1);
     if (!$('sheet').hidden) return closeSheet();
-    closeViewer();
+    if (state.viewing) return closeViewer();
+    closeMap('all');
   });
   $('viewer-close').addEventListener('click', () => history.back());
 
@@ -1349,7 +1478,9 @@
   });
 
   $('viewer-sound').addEventListener('click', () => {
-    state.wantSound = !state.wantSound;
+    // The opposite of what the button shows, so one tap always changes it,
+    // even after a phone made a video start silent against the choice.
+    state.wantSound = !$('viewer-sound').classList.contains('on');
     const video = currentVideo();
     if (video) {
       video.muted = !state.wantSound;
@@ -1386,7 +1517,7 @@
   }
   window.addEventListener('keydown', (event) => {
     if (!state.viewing || !$('sheet').hidden) {
-      if (event.key === 'Escape' && !$('sheet').hidden) history.back();
+      if (event.key === 'Escape' && (!$('sheet').hidden || atlas.open)) history.back();
       return;
     }
     if (keyer.slide) {
@@ -1636,10 +1767,11 @@
       auto.warmed = video;
       video.preload = 'auto';
       video.muted = true;
+      const use = video.use;
       const attempt = video.play();
       if (attempt && attempt.then) {
         attempt.then(() => {
-          if (Number(slide.dataset.index) === state.current) return;
+          if (video.use !== use || Number(slide.dataset.index) === state.current) return;
           video.pause();
           try { video.currentTime = 0; } catch { /* starts where it stopped */ }
         }).catch(() => {});
@@ -1731,7 +1863,7 @@
         video.removeAttribute('src');
         if (whole.item === item) Object.assign(whole, { state: 'skip', blob: null });
         plainSource(item, autoSize(item));
-      }, { once: true });
+      }, { once: true, signal: video.use.signal });
     }
     video.src = video.dataset.whole;
     video.preload = 'auto';
@@ -2174,16 +2306,27 @@
       // The admin's alone, above everything else: start the auto-scroll from here.
       if (isAdmin()) body.append(el('h3', 'first', 'Auto-scroll'), autoPanel(() => state.current));
       body.appendChild(el('h2', '', d.name));
+      // Where it was taken, under its name: its town, which opens the album of
+      // that town, and, where a map is set up, the spot itself on Waterfall's
+      // own map. No outside map service is ever linked from here.
+      const spot = !!state.me.map && Number.isFinite(meta.lat) && Number.isFinite(meta.lon);
+      if (d.place || spot) {
+        const where = el('div', 'where');
+        if (d.place) {
+          const city = el('button', 'linkish city', d.place);
+          city.addEventListener('click', () => setCity(d.place));
+          where.appendChild(city);
+        }
+        if (spot) {
+          const onMap = el('button', 'linkish on-map', 'Show on map');
+          onMap.addEventListener('click', () => showOnMap(meta.lat, meta.lon));
+          where.appendChild(onMap);
+        }
+        body.appendChild(where);
+      }
 
       const section = el('button', 'linkish', d.section_path);
       section.addEventListener('click', () => setSection(d.section_id));
-      let place = null;
-      if (d.place) {
-        place = el('a', '', d.place);
-        place.href = `https://maps.apple.com/?ll=${meta.lat},${meta.lon}&q=${meta.lat},${meta.lon}`;
-        place.target = '_blank';
-        place.rel = 'noopener noreferrer';
-      }
       // Tags: the other categories this item also appears in. Anyone can tap
       // one to see that category; only the admin can add or remove them.
       const tagBox = el('div', 'tags');
@@ -2226,7 +2369,6 @@
       body.appendChild(rows([
         ['Section', section],
         ['Taken', fmtTaken(d.taken_local) + (d.taken_src === 'file date' ? ' (file date; the camera recorded none)' : '')],
-        ['Place', place],
         ['Camera', meta.camera],
         ['Tags', (d.tags.length || isAdmin()) ? tagBox : null],
       ]));
@@ -2344,7 +2486,7 @@
         open.addEventListener('click', go);
         body.appendChild(open);
       };
-      add(state.section === null && state.tag === null, 'Everything',
+      add(state.section === null && state.tag === null && state.city === null, 'Everything',
           describe(state.totals.photos, state.totals.videos),
           (state.sections.find((s) => s.cover) || {}).cover, 0, () => setSection(null));
       for (const s of state.sections) {
@@ -2362,12 +2504,306 @@
     });
   });
 
+  // ------------------------------------------------------------------ map --
+  // Where the photos were taken (README.md, "The map"). It shows exactly what
+  // the wall shows: its wall, its section, tag or town, and Photos or Videos.
+  // Each photo with a position is a small thumbnail; photos too close together
+  // to tell apart are one stack, which shows the newest of them. A tap on a
+  // stack zooms in until it comes apart; a single photo, or a stack that never
+  // will (all taken on one spot), opens in the viewer, and Back comes back here.
+  //
+  // Everything the map is drawn from (its style, tiles, fonts and symbols)
+  // comes through this page's own address, /map/, which the server relays
+  // from the map server it is set up with; the library that draws it,
+  // MapLibre, is one of this page's own files, loaded the first time the map
+  // opens. Nothing about the map is written down on the device, and closing it
+  // takes all of it down: a map of the Hidden wall lasts no longer than the
+  // map, and the map no longer than the wall it was opened on.
+  const mapView = $('map-view');
+  const MAP_MAX_ZOOM = 18;
+  const MAP_LIB = '/static/vendor/maplibre/';
+  let mapLib = null;
+  function loadMapLib() {
+    if (!mapLib) {
+      const css = el('link');
+      css.rel = 'stylesheet';
+      css.href = `${MAP_LIB}maplibre-gl.css?v=${BUILD}`;
+      document.head.appendChild(css);
+      mapLib = import(`${MAP_LIB}maplibre-gl.mjs?v=${BUILD}`).catch((error) => {
+        mapLib = null;
+        css.remove();
+        throw error;
+      });
+    }
+    return mapLib;
+  }
+  // The server writes every address in the map's style as this page's own
+  // (/map/...). This makes sure of it, behind a proxy that told it otherwise.
+  function mapAddress(url) {
+    try {
+      const u = new URL(url, location.href);
+      if (u.pathname.startsWith('/map/')) return location.origin + u.pathname + u.search;
+    } catch { /* not an address: left as it is */ }
+    return url;
+  }
+  let noteTimer = 0;
+  function mapNote(text, briefly) {
+    clearTimeout(noteTimer);
+    $('map-note').textContent = text || '';
+    $('map-note').hidden = !text;
+    if (text && briefly) noteTimer = setTimeout(() => mapNote(''), 4000);
+  }
+  const mapDate = (build) => /^\d{8}$/.test(build || '')
+    ? new Date(+build.slice(0, 4), +build.slice(4, 6) - 1, +build.slice(6, 8))
+      .toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' })
+    : 'an unknown date';
+  const shortCount = (n) => n < 1000 ? String(n)
+    : n < 9950 ? (n / 1000).toFixed(1).replace(/\.0$/, '') + 'k' : Math.round(n / 1000) + 'k';
+
+  $('open-map').addEventListener('click', () => openMap());
+  $('map-close').addEventListener('click', () => history.back());
+
+  // `focus`, from an item's (i): open at that spot, close in, and Back goes
+  // back to that item in the viewer.
+  async function openMap(focus) {
+    if (atlas.open || !state.me || !state.me.map || state.arriving) return;
+    const token = ++atlas.token;
+    atlas.open = true;
+    atlas.place = wallPlace();
+    atlas.back = focus ? focus.back : null;
+    stopAllPreviews();
+    document.body.classList.add('mapping');
+    mapView.hidden = false;
+    const hidden = state.realm === 'hidden';
+    mapView.classList.toggle('is-hidden', hidden);
+    $('map-realm').hidden = !hidden;
+    $('map-title').textContent = $('title-text').textContent;
+    $('map-count').textContent = '';
+    mapNote('Loading the map…');
+    pushHistory();
+    let lib, found;
+    try {
+      [lib, found] = await Promise.all([
+        loadMapLib().catch(() => { throw new Error('The map could not be loaded. Try again in a moment.'); }),
+        api('/api/map?' + wallQuery())]);
+    } catch (error) {
+      if (token === atlas.token && error.message !== 'Signed out.') mapNote(error.message);
+      return;
+    }
+    if (token !== atlas.token) return;           // closed, or the wall changed, meanwhile
+    atlas.lib = lib;
+    const points = atlas.points = found.points;
+    $('map-count').textContent = `${points.length.toLocaleString()} on the map`
+      + (found.reading ? ` · finding the places of ${found.reading.toLocaleString()} more` : '');
+    const options = {
+      container: $('map'), style: '/map/styles/dark.json', maxZoom: MAP_MAX_ZOOM,
+      attributionControl: { compact: false },     // "© OpenStreetMap", always in view
+      dragRotate: false, pitchWithRotate: false, touchPitch: false, maxPitch: 0,
+      transformRequest: (url) => ({ url: mapAddress(url) }),
+    };
+    if (focus) Object.assign(options, { center: [focus.lon, focus.lat], zoom: 15 });
+    else if (points.length) Object.assign(options, { bounds: pointBounds(points), fitBoundsOptions: { padding: 64, maxZoom: 15 } });
+    else Object.assign(options, { center: [0, 20], zoom: 1.2 });
+    let map;
+    try {
+      map = new lib.Map(options);
+    } catch (error) {
+      mapNote(`This device could not draw the map (${error.message}).`);
+      return;
+    }
+    atlas.map = map;
+    map.touchZoomRotate.disableRotation();
+    map.keyboard.disableRotation();
+    if (pageIsHeld.matches) map.addControl(new lib.NavigationControl({ showCompass: false }), 'top-right');
+    let loaded = false;
+    map.on('error', () => {
+      // Before its style has come, the map itself is not coming. After, a
+      // tile that did not come leaves a gap, and the rest of it stays usable.
+      if (!loaded && token === atlas.token) mapNote('The map is not answering. Try again in a while.');
+    });
+    // The photos go on as soon as the style is there, without waiting for the
+    // first tiles of the map under them to be drawn.
+    map.once('style.load', () => {
+      if (token !== atlas.token) return;
+      loaded = true;
+      mapNote(points.length ? ''
+        : found.reading ? 'Still finding where these were taken. Try again in a little while.'
+        : 'Nothing here has a place on the map.');
+      map.addSource('photos', {
+        type: 'geojson', cluster: true, clusterRadius: 56, clusterMaxZoom: 23, maxzoom: 24,
+        clusterProperties: { best: ['max', ['get', 'r']] },     // the newest of a stack, shown on it
+        data: { type: 'FeatureCollection', features: points.map((p, r) => ({
+          type: 'Feature', properties: { r }, geometry: { type: 'Point', coordinates: [p[2], p[1]] } })) },
+      });
+      // Drawn as nothing: it is there so that the stacks are worked out where
+      // the map is being looked at, for drawPins to put the thumbnails on.
+      map.addLayer({ id: 'photos', type: 'circle', source: 'photos',
+                     paint: { 'circle-radius': 0, 'circle-opacity': 0, 'circle-stroke-width': 0 } });
+      map.on('render', drawPins);
+      if (focus) markSpot(focus.lat, focus.lon);
+    });
+  }
+
+  function pointBounds(points) {
+    let west = 180, south = 90, east = -180, north = -90;
+    for (const p of points) {
+      west = Math.min(west, p[2]); east = Math.max(east, p[2]);
+      south = Math.min(south, p[1]); north = Math.max(north, p[1]);
+    }
+    return [[west, south], [east, north]];
+  }
+
+  // MapLibre's own way of putting HTML on clustered points: each time the map
+  // is drawn, the stacks and single photos where it is being looked at are
+  // asked for, and each gets its pin; pins no longer there are taken off.
+  function drawPins() {
+    const map = atlas.map;
+    if (!map || !map.getSource('photos') || !map.isSourceLoaded('photos')) return;
+    const now = new Set();
+    for (const feature of map.querySourceFeatures('photos')) {
+      const p = feature.properties;
+      const key = p.cluster ? 'c' + p.cluster_id : 'p' + p.r;
+      if (now.has(key)) continue;             // the same stack, from the next tile
+      now.add(key);
+      let pin = atlas.pins.get(key);
+      if (!pin) {
+        // A single photo at its own position: a tile's is only as exact as
+        // the zoom it was drawn for, and the pin is kept for every zoom. A
+        // stack is one zoom's own, and lies where that zoom put it.
+        const point = atlas.points[p.r];
+        const at = p.cluster ? feature.geometry.coordinates : [point[2], point[1]];
+        pin = new atlas.lib.Marker({ element: makePin(p) }).setLngLat(at);
+        atlas.pins.set(key, pin);
+      }
+      if (!atlas.shown.has(key)) pin.addTo(map);
+    }
+    for (const key of atlas.shown) if (!now.has(key)) atlas.pins.get(key).remove();
+    atlas.shown = now;
+    if (atlas.pins.size > 600) {               // pins of other zooms: made again if needed
+      for (const key of [...atlas.pins.keys()]) if (!now.has(key)) atlas.pins.delete(key);
+    }
+  }
+
+  // One small thumbnail. A stack has two cards behind it and how many it holds.
+  function makePin(p) {
+    const point = atlas.points[p.cluster ? p.best : p.r];
+    const pin = el('button', p.cluster ? 'pin stack' : 'pin');
+    pin.type = 'button';
+    if (p.cluster) pin.append(el('span', 'card'), el('span', 'card'));
+    const face = el('span', 'face');
+    const img = el('img');
+    img.alt = '';
+    img.draggable = false;
+    img.decoding = 'async';
+    img.src = photoUrl({ key: point[4], kf: point[5] }, 't');
+    face.appendChild(img);
+    pin.appendChild(face);
+    if (p.cluster) pin.appendChild(el('span', 'count', shortCount(p.point_count)));
+    else if (point[3] === 'v') pin.appendChild(el('span', 'play'));
+    pin.setAttribute('aria-label', p.cluster ? `${plural(p.point_count, 'item')} here`
+      : point[3] === 'v' ? 'A video' : 'A photo');
+    pin.addEventListener('click', (event) => { event.stopPropagation(); tapPin(p); });
+    return pin;
+  }
+
+  async function tapPin(p) {
+    const map = atlas.map, token = atlas.token;
+    if (!map || state.viewing) return;
+    if (!p.cluster) return openAlbum([p.r]);
+    const source = map.getSource('photos');
+    try {
+      const zoom = await source.getClusterExpansionZoom(p.cluster_id);
+      const ranks = (await source.getClusterLeaves(p.cluster_id, Infinity, 0)).map((f) => f.properties.r);
+      if (token !== atlas.token) return;
+      if (zoom > MAP_MAX_ZOOM) return openAlbum(ranks);       // a stack that never comes apart
+      // Closer, to the zoom the stack comes apart at, and never short of it
+      // (or the next tap would stop there again), centred on its photos'
+      // own positions: the pin is only where its own zoom drew it.
+      const [[west, south], [east, north]] = pointBounds(ranks.map((r) => atlas.points[r]));
+      map.easeTo({ center: [(west + east) / 2, (south + north) / 2], zoom });
+    } catch { /* closed, or the map moved on, meanwhile: another tap asks again */ }
+  }
+
+  // The photos under one marker, opened in the viewer over the map. The viewer
+  // and the wall are one list, so they take the wall's place behind the map
+  // until it closes, which puts the wall back as it was. Newest first, unless
+  // the wall is in Oldest order; asked for by number, a page at a time (loadMore).
+  async function openAlbum(ranks) {
+    if (state.viewing) return;
+    const token = atlas.token;
+    const newest = prefs.order !== 'old';
+    state.ids = ranks.slice().sort((a, b) => (newest ? b - a : a - b)).map((r) => atlas.points[r][0]);
+    state.idsAt = 0;
+    resetWall();
+    await state.pending;
+    if (token !== atlas.token || !state.ids || state.viewing) return;
+    if (state.items.length) openViewer(0);
+    else mapNote('These could not be opened. Try again in a moment.', true);
+  }
+
+  // A ring on the spot an item's "Show on map" asked for.
+  function markSpot(lat, lon) {
+    if (!atlas.map || !atlas.lib) return;
+    if (!atlas.halo) {
+      const ring = el('div', 'halo');
+      ring.appendChild(el('span'));
+      atlas.halo = new atlas.lib.Marker({ element: ring });
+    }
+    atlas.halo.setLngLat([lon, lat]).addTo(atlas.map);
+  }
+
+  // "Show on map", in an item's (i): the map, at that spot. Back comes back
+  // to the item. An item opened from the map has the map under it already.
+  function showOnMap(lat, lon) {
+    const back = state.current;
+    closeSheet();
+    closeViewer(true);
+    if (!atlas.open) return unwindTo(0, () => openMap({ lat, lon, back }));
+    unwindTo(1, () => {
+      if (!atlas.map) return;
+      atlas.map.jumpTo({ center: [lon, lat], zoom: Math.max(15, atlas.map.getZoom()) });
+      markSpot(lat, lon);
+    });
+  }
+
+  // `restore`: 'all' (Back) puts the wall back as it was, and the item the map
+  // was opened from back in the viewer; 'wall' (the wall being switched) only
+  // the wall, so that it is what is kept. Without it, whoever closes the map
+  // is about to change the wall anyway.
+  function closeMap(restore) {
+    if (!atlas.open) return;
+    atlas.open = false;
+    atlas.token += 1;
+    if (atlas.map) atlas.map.remove();
+    atlas.map = null;
+    atlas.halo = null;
+    atlas.points = [];
+    atlas.pins.clear();
+    atlas.shown = new Set();
+    $('map').textContent = '';
+    mapView.hidden = true;
+    mapNote('');
+    document.body.classList.remove('mapping');
+    const { place, back } = atlas;
+    atlas.place = atlas.back = null;
+    const album = state.ids !== null;
+    state.ids = null;
+    if (!restore || !place) return;
+    if (album) showPlace(place);                // the wall it was before a photo was opened from the map
+    else goBackTo(place);
+    if (restore === 'all' && back !== null && back < state.items.length) openViewer(back);
+  }
+
   // ------------------------------------------------- settings and admin --
   $('open-settings').addEventListener('click', () => openSettings());
 
   function openSettings(again = false) {
     (again ? reopenSheet : openSheet)((body) => {
       body.appendChild(el('h2', '', 'Settings'));
+      // The admin's menu, top to bottom (asked for): the Wall, this device's
+      // settings, then auto-scroll, adding, the library, passwords, Log out of
+      // admin, and the version last of all. Everyone else's is as it was.
+      if (isAdmin()) body.appendChild(wallSwitch());
       body.appendChild(option('Video quality', segmented(
         [[0, 'Auto'], [720, '720p+'], [1080, '1080p+'], [1440, '1440p']], prefs.videoMin,
         (v) => { prefs.videoMin = v; savePrefs(); })));
@@ -2383,17 +2819,22 @@
       const speed = link.samples
         ? `About ${(link.bps / 8e6).toFixed(link.bps < 8e6 ? 2 : 1)} MB per second, ${Math.round(link.rtt)} ms away`
         : 'Not measured yet. Scroll a little first.';
-      body.appendChild(rows([['Link', speed],
-                             ['Version', state.me.version + (state.me.simulated ? ` · simulated link ${state.me.simulated}` : '')],
-                             // The credit the data's licence asks for, where the names are shown.
-                             ['Place names', 'GeoNames (geonames.org), CC BY 4.0']]));
+      // The place names' credit (GeoNames, CC BY 4.0) is not on this sheet: it
+      // travels with the data (data/ATTRIBUTION.txt) and in the notices.
+      const version = ['Version', state.me.version + (state.me.simulated ? ` · simulated link ${state.me.simulated}` : '')];
+      if (isAdmin()) {
+        body.appendChild(rows([['Link', speed]]));
+        adminPanel(body);
+        body.appendChild(rows([version]));
+        return;
+      }
+      body.appendChild(rows([['Link', speed], version]));
 
       body.appendChild(el('h3', '', 'Admin'));
-      if (isAdmin()) adminPanel(body);
-      else unlockForm(body);
+      unlockForm(body);
 
       // Only when a viewing password is in force is there anything to sign out of.
-      if (!isAdmin() && state.me.has_viewer) {
+      if (state.me.has_viewer) {
         const out = el('button', 'plain danger', 'Sign out');
         out.addEventListener('click', async () => { await api('/api/logout', {}); await refreshMe(); showGate(); });
         body.appendChild(out);
@@ -2433,33 +2874,35 @@
     body.appendChild(form);
   }
 
-  function adminPanel(body) {
-    // First thing in the panel, so it is never hunted for: leave admin and go
-    // back to the site as everyone else sees it.
-    const out = el('button', 'plain', 'Log out of admin');
-    out.addEventListener('click', async () => {
-      await api('/api/logout', {});
-      await refreshMe();
-      if (!state.me.role) return showGate();
-      await setRealm('visible');
-    });
-    body.appendChild(out);
-    body.appendChild(el('p', 'muted small', 'Logging out shows the site as everyone else sees it. The switch below does the same without logging out.'));
-    body.appendChild(option('Wall', segmented([['visible', 'Visible'], ['hidden', 'Hidden']],
+  // The admin's Wall switch, at the very top of the menu. It changes the wall
+  // behind the menu, which stays open.
+  function wallSwitch() {
+    return option('Wall', segmented([['visible', 'Visible'], ['hidden', 'Hidden']],
       state.realm, (realm) => {
         // A second tap on the wall showing must not start it afresh and lose its place.
         if (realm === state.realm) return;
         setRealm(realm, true);
         up.follow();
-      })));
+      }));
+  }
 
+  function adminPanel(body) {
     body.appendChild(el('h3', '', 'Auto-scroll'));
     body.appendChild(autoPanel(tileNearTop));
+
+    // The steps for copying in from the NAS are filled in by the library's
+    // status, below, which knows the door's address.
+    const steps = el('ol', 'steps');
+    body.appendChild(el('h3', '', 'Adding photos and videos'));
+    body.appendChild(uploadPanel());
+    const fromNas = el('details', 'more');
+    fromNas.appendChild(el('summary', '', 'From the NAS itself'));
+    fromNas.appendChild(steps);
+    body.appendChild(fromNas);
 
     body.appendChild(el('h3', '', 'Library'));
     const status = body.appendChild(el('div'));
     status.appendChild(el('p', 'muted', 'Loading…'));
-    const steps = el('ol', 'steps');
     const refresh = () => renderStatus(status, steps).catch(() => {});
     refresh();
     sheetTimer = setInterval(refresh, 3000);
@@ -2468,16 +2911,18 @@
     rescan.addEventListener('click', async () => { await api('/api/admin/rescan', { check: true }); refresh(); });
     body.appendChild(rescan);
 
-    body.appendChild(el('h3', '', 'Adding photos and videos'));
-    body.appendChild(uploadPanel());
-    const fromNas = el('details', 'more');
-    fromNas.appendChild(el('summary', '', 'From the NAS itself'));
-    fromNas.appendChild(steps);
-    body.appendChild(fromNas);
-
     body.appendChild(el('h3', '', 'Passwords'));
     body.appendChild(passwordForm());
 
+    // Leave admin and go back to the site as everyone else sees it.
+    const out = el('button', 'plain', 'Log out of admin');
+    out.addEventListener('click', async () => {
+      await api('/api/logout', {});
+      await refreshMe();
+      if (!state.me.role) return showGate();
+      await setRealm('visible');
+    });
+    body.appendChild(out);
   }
 
   async function renderStatus(target, steps) {
@@ -2524,6 +2969,10 @@
       ['Video chip', s.hardware.in_use ? 'In use: ' + s.hardware.path
         : 'Not in use. ' + (s.hardware.why || 'Converting in software.')],
       ['Chip misses', s.hardware.fallbacks ? `${s.hardware.fallbacks} files redone in software` : null],
+      // Only where a map is set up: whether its server answers, so that one
+      // that does not is seen here and not only as an empty map.
+      ['Map', !s.map ? null : s.map.ok ? `Working · OpenStreetMap as of ${mapDate(s.map.build)}`
+        : `Not answering at ${s.map.address} (${s.map.error || 'no reason given'})`],
     ]));
     for (const f of s.failures) target.appendChild(el('p', 'fail', `${f.rel_path}: ${f.error}`));
     // Which files were left alone, so that nobody has to go looking for them.
@@ -3034,9 +3483,8 @@
     const describe = () => {
       viewer.placeholder = state.me.has_viewer ? 'New viewing password' : 'Viewing password (none)';
       note.style.color = '';
-      note.textContent = state.me.has_viewer
-        ? 'A viewing password is set: browsing asks for it first.'
-        : 'No viewing password: anyone who can reach this address can browse the Visible wall.';
+      // With none set, the box says "(none)" and nothing more (asked for).
+      note.textContent = state.me.has_viewer ? 'A viewing password is set: browsing asks for it first.' : '';
       drop.hidden = !state.me.has_viewer;
     };
     describe();
@@ -3047,7 +3495,7 @@
         state.me.has_viewer = result.has_viewer;
         admin.value = viewer.value = '';
         describe();
-        note.textContent = 'Saved. Other devices have been signed out. ' + note.textContent;
+        note.textContent = ('Saved. Other devices have been signed out. ' + note.textContent).trim();
       } catch (error) {
         note.style.color = 'var(--danger)';
         note.textContent = error.message;

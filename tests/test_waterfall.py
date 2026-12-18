@@ -24,8 +24,11 @@ whose converter is broken cannot be produced at all.
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import http.client
+import http.server
+import inspect
 import io
 import json
 import math
@@ -41,6 +44,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
+from unittest import mock
 import warnings
 import xml.etree.ElementTree as ET
 
@@ -1114,7 +1119,7 @@ class TestHTTP(unittest.TestCase):
         # appears only when the Wall switch in the menu is used. No test here
         # can click; this keeps the sign-in from switching walls again.
         js = self.client().get("/static/app.js").get_data(as_text=True)
-        unlock = js[js.index("function unlockForm(body)"):js.index("function adminPanel(body)")]
+        unlock = js[js.index("function unlockForm(body)"):js.index("function wallSwitch()")]
         self.assertNotIn("setRealm", unlock)
         self.assertIn("openSettings(true)", unlock, "it shows the admin menu instead")
         self.assertEqual(js.count("setRealm('hidden')"), 0, "nothing chooses the Hidden wall but the switch")
@@ -1126,10 +1131,10 @@ class TestHTTP(unittest.TestCase):
         # wall has arrived. No test here can click (a real browser was used for
         # that); this keeps the pieces from being undone.
         js = self.client().get("/static/app.js").get_data(as_text=True)
-        panel = js[js.index("function adminPanel(body)"):js.index("async function renderStatus(")]
-        self.assertIn("if (realm === state.realm) return;", panel, "a second tap must not lose the wall's place")
-        self.assertIn("setRealm(realm, true);", panel)
-        self.assertIn("up.follow();", panel)
+        wall = js[js.index("function wallSwitch()"):js.index("function adminPanel(body)")]
+        self.assertIn("if (realm === state.realm) return;", wall, "a second tap must not lose the wall's place")
+        self.assertIn("setRealm(realm, true);", wall)
+        self.assertIn("up.follow();", wall)
         self.assertEqual(js.count("setRealm(realm, true)"), 1, "the admin menu's switch alone keeps a menu open")
         realm = js[js.index("async function setRealm(realm"):js.index("const places = {")]
         self.assertIn("if (!menuStays || target !== realm) { unwindHistory(); closeSheet(); }", realm)
@@ -1305,7 +1310,9 @@ class TestHTTP(unittest.TestCase):
         self.assertIn("whole.state = 'skip';", fetch)
         self.assertIn("if (video.dataset.whole) return true;", js)
         drop = js[js.index("function dropSlide(index)"):js.index("function renderWindow()")]
-        self.assertIn("letGoWhole(video);", drop)
+        self.assertIn("if (player) giveBackPlayer(player);", drop)
+        self.assertIn("letGoWhole(video);", js[js.index("function giveBackPlayer(video)"):js.index("function buildSlide(index)")],
+                      "the slide's player, handed back, lets go of it (since 0.8.3)")
         begin = js[js.index("function autoBegin(index)"):js.index("function neededPlays(video)")]
         self.assertIn("if (i === index || i === target || !held) continue;", begin)
         stop = js[js.index("function stopAuto()"):js.index("function autoBegin(index)")]
@@ -1421,6 +1428,96 @@ class TestHTTP(unittest.TestCase):
         loops = [plays + 1 < needed(1, 12.03) for plays in range(needed(1, 12.03))]
         self.assertEqual(loops, [True, True, True, True, False])
         self.assertEqual([plays + 1 < needed(1, 70) for plays in range(needed(1, 70))], [False], "a longer one: once, ending")
+
+    def test_the_sound_choice_carries_from_video_to_video(self):
+        # Reported: sound turned on for a video was off again at the next one,
+        # by a swipe or by the auto-scroll, a photo between or not. On an
+        # iPhone a video player may start with sound only if a tap started it
+        # or it was made during a tap, and the viewer made a new player for
+        # every video, during a swipe or the auto-scroll's own move. So the
+        # deck's players are made during taps and used again. Proven in Safari's
+        # engine held to the iPhone's rule (scripts/browsers/webkit-sound.swift);
+        # this keeps the pieces from being undone.
+        js = self.client().get("/static/app.js").get_data(as_text=True)
+        players = js[js.index("const PLAYERS = "):js.index("function buildSlide(index)")]
+        self.assertIn("for (const type of ['touchend', 'pointerup', 'click', 'keydown'])", players)
+        self.assertIn("document.addEventListener(type, makePlayers, { capture: true, passive: true });", players,
+                      "made before the tap's own handler builds any slide")
+        self.assertIn("video.madeInTap = true;", players)
+        self.assertIn("if (video.madeInTap && players.length < PLAYERS) players.push(video);", players,
+                      "a player made outside a tap is never kept: it could not sound")
+        self.assertIn("video.use.abort();", players, "a player's listeners end with its slide")
+        self.assertIn("video.removeAttribute('src'); video.load();", players, "and its decoder is given back")
+        build = js[js.index("function buildSlide(index)"):js.index("const mainVideo =")]
+        self.assertIn("const video = takePlayer();", build)
+        self.assertNotIn("el('video')", build)
+        self.assertEqual(build.count("video.addEventListener("), 6)
+        self.assertEqual(build.count(", use);"), 6, "every listener of a slide's player ends with its use")
+        drop = js[js.index("function dropSlide(index)"):js.index("function renderWindow()")]
+        self.assertIn("if (player) giveBackPlayer(player);", drop)
+        # Its other listeners, and a refusal that comes back after the player
+        # has gone to another slide, leave that slide alone.
+        self.assertEqual(js.count("{ once: true, signal: video.use.signal }"), 2, "setVideoSize, and the whole video's error")
+        play = js[js.index("function playCurrent(video, slide)"):js.index("function setVideoSize(choice)")]
+        self.assertIn("const still = () => video.use === use && Number(slide.dataset.index) === state.current;", play)
+        self.assertEqual(play.count("if (!still()) return;"), 2)
+        self.assertIn("{ once: true, signal: use.signal }", play)
+        self.assertIn("video.muted = !state.wantSound;", play, "every video starts as the button was left")
+        self.assertIn("if (video.use !== use || Number(slide.dataset.index) === state.current) return;",
+                      js[js.index("auto.warmed = video;"):js.index("const WHOLE_MAX")])
+        # One tap on the button always changes what it shows, also when a phone
+        # made a video start silent against the choice (it took two taps).
+        sound = js[js.index("$('viewer-sound').addEventListener('click'"):js.index("$('viewer-section').addEventListener")]
+        self.assertIn("state.wantSound = !$('viewer-sound').classList.contains('on');", sound)
+        self.assertNotIn("state.wantSound = !state.wantSound", sound)
+        self.assertEqual(js.count("state.wantSound = "), 1, "nothing else changes the choice: photos between leave it")
+
+    def test_the_admins_menu_is_in_the_order_asked_for(self):
+        # Asked for (admin only): the Wall at the very top, above Video
+        # quality; after auto-scroll, adding photos and videos, then the
+        # library, then passwords, then Log out of admin, and the version last
+        # of all. Gone for everyone: the place names' credit (it travels with
+        # the data); gone for the admin: the explanations under Log out and
+        # under an unset viewing password.
+        js = self.client().get("/static/app.js").get_data(as_text=True)
+        menu = js[js.index("function openSettings(again = false)"):js.index("function unlockForm(body)")]
+        self.assertLess(menu.index("if (isAdmin()) body.appendChild(wallSwitch());"), menu.index("'Video quality'"))
+        admin = menu[menu.index("if (isAdmin()) {"):menu.index("return;\n      }")]
+        self.assertEqual([admin.index(x) for x in ("rows([['Link', speed]])", "adminPanel(body);", "rows([version])")],
+                         sorted(admin.index(x) for x in ("rows([['Link', speed]])", "adminPanel(body);", "rows([version])")))
+        self.assertIn("body.appendChild(rows([['Link', speed], version]));", menu, "everyone else's, as before")
+        panel = js[js.index("function adminPanel(body)"):js.index("async function renderStatus(")]
+        order = ["'Auto-scroll'", "'Adding photos and videos'", "'Library'", "'Passwords'", "'Log out of admin'"]
+        self.assertEqual([panel.index(x) for x in order], sorted(panel.index(x) for x in order))
+        self.assertNotIn("wallSwitch", panel)
+        for gone in ("'Place names'", "GeoNames (geonames.org)", "'Logging out shows the site", "'No viewing password"):
+            self.assertNotIn(gone, js)
+        self.assertEqual(js.count("wallSwitch()"), 2, "declared, and made at the top of the admin's menu only")
+
+    def test_an_items_town_opens_the_album_of_that_town(self):
+        # Asked for: the nearest named town under the file name, before
+        # Section, as a button that shows every photo taken there.
+        js = self.client().get("/static/app.js").get_data(as_text=True)
+        details = js[js.index("$('viewer-info').addEventListener('click'"):js.index("// ------------------------------------------------------------ sections --")]
+        button = "const city = el('button', 'linkish city', d.place);"
+        self.assertLess(details.index("body.appendChild(el('h2', '', d.name));"), details.index(button))
+        self.assertLess(details.index(button), details.index("['Section', section]"))
+        self.assertIn("city.addEventListener('click', () => setCity(d.place));", details)
+        city = js[js.index("function setCity(city)"):js.index("$('order').addEventListener")]
+        for line in ("state.section = null;", "state.tag = null;", "state.city = city;", "resetWall();"):
+            self.assertIn(line, city)
+        self.assertIn("if (state.city !== null) query.set('place', state.city);", js)
+        self.assertIn("$('title-text').textContent = state.city !== null ? state.city", js)
+        # Every other way of choosing what the wall shows leaves the album.
+        self.assertGreaterEqual(js.count("state.city = null;"), 3, "a section, a tag, another wall")
+        self.assertIn("add(state.section === null && state.tag === null && state.city === null, 'Everything',", js)
+        keep = js[js.index("function keepPlace()"):js.index("function writeHiddenPlace()")]
+        self.assertIn("city: state.city, cityTotals: state.cityTotals,", keep, "kept with each wall's place")
+        write = js[js.index("function writeHiddenPlace()"):js.index("function readHiddenPlace()")]
+        self.assertLess(write.index("if (place.city) {"), write.index("localStorage.setItem("),
+                        "a Hidden album by town is never written on the phone: a town is something of what was on it")
+        self.assertNotIn("city", write[write.index("localStorage.setItem("):])
+        self.assertIn("city: place.city || null,", js[js.index("async function showPlace(place)"):js.index("function goBackTo(place)")])
 
     def test_the_slow_pan_and_zoom_moves_steadily_and_never_shows_an_edge(self):
         # Asked for: smoother, "perhaps moving a little faster". One leg every
@@ -1891,6 +1988,496 @@ class TestSmallCopiesOnly(unittest.TestCase):
             tick()
         self.assertIn("Visible/Cut/IMG_8032.jpg", {f["rel_path"] for f in library.failures()})
         library.close()
+
+
+class TestPlaceAlbums(unittest.TestCase):
+    """An album by town: everything on one wall named for the same town, from
+    any folder and any year. The town is worked out once per item, in the
+    background, and kept in the index; the album and the item's own (i) read
+    the same name, so the album is exactly the items that name it."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="waterfall-places-")
+        point_at(os.path.join(self.dir, "data"), os.path.join(self.dir, "data", "media"))
+        auth.set_passwords(ADMIN, None)
+        v, h = os.path.join(config.MEDIA_DIR, "Visible"), os.path.join(config.MEDIA_DIR, "Hidden")
+        f = fixtures
+        f.photo(os.path.join(v, "Trips", "IMG_8001.jpg"), 900, 600, "O1", when="2024:06:01 10:00:00", gps=(59.913, 10.739))
+        f.photo(os.path.join(v, "Trips", "IMG_8002.jpg"), 900, 600, "O2", when="2019:06:01 10:00:00", gps=(59.921, 10.752))
+        f.photo(os.path.join(v, "Home", "IMG_8003.jpg"), 900, 600, "O3", when="2021:01:01 10:00:00", gps=(59.915, 10.745))
+        f.photo(os.path.join(v, "Trips", "IMG_8004.jpg"), 900, 600, "B1", when="2024:06:05 10:00:00", gps=(60.392, 5.324))
+        f.photo(os.path.join(v, "Trips", "IMG_8005.jpg"), 900, 600, "none", when="2024:06:06 10:00:00")
+        f.photo(os.path.join(h, "Secret", "IMG_8006.jpg"), 900, 600, "S1", when="2024:06:07 10:00:00", gps=(59.914, 10.741))
+        convert_everything()
+        self.oslo, self.bergen = places.nearest(59.913, 10.739), places.nearest(60.392, 5.324)
+
+    def tearDown(self):
+        point_at(DATA)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def name_all(self):
+        rounds = 0
+        while library.sync_places(limit=2):          # a small batch, so the batching is tested too
+            rounds += 1
+        return rounds
+
+    def album(self, realm, place, kind="all"):
+        return sorted(library.item(i["id"], allow_hidden=True)["name"]
+                      for i in library.feed(realm, None, "new", 1, 0, 100, kind, None, place))
+
+    def test_an_album_is_every_item_named_for_the_same_town_on_one_wall(self):
+        self.assertTrue(self.oslo and self.bergen and self.oslo != self.bergen, (self.oslo, self.bergen))
+        self.assertEqual(self.album("visible", self.oslo), [], "not named yet: nothing claims to be there")
+        self.assertEqual(self.name_all(), 3, "six items, two at a time")
+        self.assertEqual(self.album("visible", self.oslo), ["IMG_8001.jpg", "IMG_8002.jpg", "IMG_8003.jpg"],
+                         "both folders, years apart")
+        self.assertEqual(self.album("visible", self.bergen), ["IMG_8004.jpg"])
+        self.assertEqual(self.album("hidden", self.oslo), ["IMG_8006.jpg"], "the Hidden wall's own, and only it")
+        self.assertEqual(library.place_totals("visible", self.oslo), {"photos": 3, "videos": 0})
+        self.assertEqual(library.place_totals("hidden", self.oslo), {"photos": 1, "videos": 0})
+        self.assertEqual(self.album("visible", self.oslo, "video"), [])
+        # The (i) names the album the item is in; one with no position, none.
+        for name in ("IMG_8001.jpg", "IMG_8003.jpg"):
+            self.assertEqual(item_named(name)["place"], self.oslo)
+        self.assertIsNone(item_named("IMG_8005.jpg").get("place"))
+        self.assertNotIn("IMG_8005.jpg", self.album("visible", self.oslo) + self.album("visible", self.bergen))
+
+    def test_the_wall_is_part_of_the_question_over_http(self):
+        self.name_all()
+        from waterfall.app import app
+        visitor = app.test_client()
+        r = visitor.get("/api/feed?" + urllib.parse.urlencode({"realm": "hidden", "place": self.oslo}))
+        self.assertEqual(r.status_code, 403, "the Hidden wall's album is the admin's")
+        got = visitor.get("/api/feed?" + urllib.parse.urlencode({"place": self.oslo})).get_json()
+        self.assertEqual(len(got["items"]), 3)
+        self.assertEqual(got["totals"], {"photos": 3, "videos": 0})
+        hidden_id = library.connect().execute("SELECT id FROM items WHERE name='IMG_8006.jpg'").fetchone()["id"]
+        self.assertNotIn(hidden_id, [i["id"] for i in got["items"]])
+        later = visitor.get("/api/feed?" + urllib.parse.urlencode({"place": self.oslo, "offset": 1})).get_json()
+        self.assertNotIn("totals", later, "counted once, with the first page")
+        self.assertNotIn("totals", visitor.get("/api/feed").get_json(), "nor for any other wall")
+        admin = app.test_client()
+        admin.post("/api/login", json={"password": ADMIN}, headers={"X-Waterfall": "1"})
+        got = admin.get("/api/feed?" + urllib.parse.urlencode({"realm": "hidden", "place": self.oslo})).get_json()
+        self.assertEqual([i["id"] for i in got["items"]], [hidden_id])
+        one = visitor.get(f"/api/item/{got['items'][0]['id']}")
+        self.assertEqual(one.status_code, 404, "and the item itself stays the admin's")
+
+    def test_a_new_list_of_places_names_everything_again(self):
+        self.name_all()
+        self.assertEqual(library.sync_places(), 0, "named once")
+        stamps = {r[0] for r in library.connect().execute("SELECT place_v FROM items WHERE status='ready'")}
+        self.assertEqual(stamps, {library.place_stamp()})
+        self.assertTrue(library.place_stamp().startswith(places.fingerprint() + "."))
+        # A village added by hand, or a rebuilt list: everything is named again.
+        was = places._fingerprint
+        try:
+            places._fingerprint = "another list"
+            self.assertIsNotNone(item_named("IMG_8001.jpg")["place"], "until then, worked out on the spot")
+            self.assertEqual(library.sync_places(limit=100), 6)
+            self.assertEqual(library.sync_places(), 0)
+        finally:
+            places._fingerprint = was
+        self.name_all()
+        # The (i) reads the name kept for the album, not one worked out afresh.
+        con = library.connect()
+        with con:
+            con.execute("UPDATE items SET place='Elsewhere, Norway' WHERE name='IMG_8001.jpg'")
+        self.assertEqual(item_named("IMG_8001.jpg")["place"], "Elsewhere, Norway")
+        self.assertEqual(self.album("visible", "Elsewhere, Norway"), ["IMG_8001.jpg"])
+        # Converted afresh (new content), an item is named again.
+        self.assertIn("trashed=?, place_v=NULL WHERE id=?", inspect.getsource(library.convert))
+        # ...and an item changed while it was being named is left for the next round.
+        with con:
+            con.execute("UPDATE items SET place_v=NULL")
+        real = library.places.nearest
+        def meanwhile(lat, lon):
+            with library.connect():
+                library.connect().execute("UPDATE items SET info=info || ' ' WHERE name='IMG_8002.jpg'")
+            return real(lat, lon)
+        try:
+            library.places.nearest = meanwhile
+            library.sync_places(limit=100)
+        finally:
+            library.places.nearest = real
+        row = con.execute("SELECT place_v FROM items WHERE name='IMG_8002.jpg'").fetchone()
+        self.assertIsNone(row["place_v"])
+        self.assertEqual(library.sync_places(limit=100), 1)
+
+    def test_the_converter_names_towns_between_conversions(self):
+        from waterfall import worker
+        tick = inspect.getsource(worker.Worker._tick)
+        self.assertLess(tick.index("named = library.sync_places()"), tick.index("todo = library.pending()"))
+        self.assertIn("if named:\n                return", tick, "and goes round again at once while idle")
+
+
+class FakeMapServer:
+    """A stand-in for the map server the relay is set up with: it answers what
+    it is told to, and keeps every request it was sent, headers and all."""
+
+    def __init__(self):
+        self.asked: list = []
+        self.answers: dict = {}           # path -> (status, headers, body)
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                outer.asked.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+                path = urllib.parse.unquote(self.path.split("?")[0])
+                status, headers, body = outer.answers.get(path, (404, {}, b"not here"))
+                if headers.get("ETag") and self.headers.get("If-None-Match") == headers["ETag"]:
+                    status, body = 304, b""
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def nobody_listening() -> str:
+    """An address on this machine where nothing answers."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return f"http://127.0.0.1:{s.getsockname()[1]}"
+
+
+class TestMap(unittest.TestCase):
+    """The map (README.md, "The map"): where the photos on a wall were taken.
+    Positions are kept in the index with the towns; the map's points are what
+    the wall shows and never the other wall's; the photos under one marker
+    open through the feed, which answers only for the wall asked for; and the
+    map itself is relayed from the map server set up, a few known paths, with
+    nothing of the visitor's passed on."""
+
+    NAMES = ("IMG_8001.jpg", "IMG_8002.jpg", "IMG_8003.jpg", "IMG_8004.jpg", "IMG_8005.jpg", "IMG_8006.jpg")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp(prefix="waterfall-map-")
+        point_at(os.path.join(cls.dir, "data"), os.path.join(cls.dir, "data", "media"))
+        auth.set_passwords(ADMIN, None, clear_viewer=True)
+        v, h = os.path.join(config.MEDIA_DIR, "Visible"), os.path.join(config.MEDIA_DIR, "Hidden")
+        f = fixtures
+        f.photo(os.path.join(v, "Trips", "IMG_8001.jpg"), 900, 600, "O1", when="2024:06:01 10:00:00", gps=(59.913, 10.739))
+        f.photo(os.path.join(v, "Trips", "IMG_8002.jpg"), 900, 600, "O2", when="2019:06:01 10:00:00", gps=(59.921, 10.752))
+        f.photo(os.path.join(v, "Home", "IMG_8003.jpg"), 900, 600, "O3", when="2021:01:01 10:00:00", gps=(59.915, 10.745))
+        f.photo(os.path.join(v, "Trips", "IMG_8004.jpg"), 900, 600, "B1", when="2024:06:05 10:00:00", gps=(60.392, 5.324))
+        f.photo(os.path.join(v, "Trips", "IMG_8005.jpg"), 900, 600, "none", when="2024:06:06 10:00:00")
+        f.photo(os.path.join(h, "Secret", "IMG_8006.jpg"), 900, 600, "S1", when="2024:06:07 10:00:00", gps=(59.914, 10.741))
+        convert_everything()
+        while library.sync_places(limit=50):
+            pass
+        cls.id = {name: item_named(name)["id"] for name in cls.NAMES}
+        cls.oslo = places.nearest(59.913, 10.739)
+
+    @classmethod
+    def tearDownClass(cls):
+        point_at(DATA)
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    def setUp(self):
+        from waterfall import app as web
+        self.web = web
+        web._map_down["until"] = 0.0
+        web._map_seen.update(at=0.0, value=None)
+        auth.set_passwords(ADMIN, None, clear_viewer=True)
+
+    def client(self, password: str | None = None):
+        c = self.web.app.test_client()
+        if password:
+            r = c.post("/api/login", json={"password": password}, headers={"X-Waterfall": "1"})
+            self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        return c
+
+    def names(self, ids_: list) -> list:
+        by_id = {v: k for k, v in self.id.items()}
+        return [by_id[i] for i in ids_]
+
+    # ------------------------------------------------------------ positions --
+    def test_positions_are_kept_in_the_index_with_the_towns(self):
+        con = library.connect()
+        row = con.execute("SELECT lat, lon FROM items WHERE name='IMG_8001.jpg'").fetchone()
+        self.assertAlmostEqual(row["lat"], 59.913, places=3)
+        self.assertAlmostEqual(row["lon"], 10.739, places=3)
+        self.assertIsNone(con.execute("SELECT lat FROM items WHERE name='IMG_8005.jpg'").fetchone()["lat"],
+                          "no position, none kept")
+        got = library.map_points("visible")
+        self.assertEqual(self.names([p[0] for p in got["points"]]),
+                         ["IMG_8002.jpg", "IMG_8003.jpg", "IMG_8001.jpg", "IMG_8004.jpg"],
+                         "oldest first, so that the last of a stack is its newest")
+        first = got["points"][0]
+        self.assertEqual(len(first), 5, "id, latitude, longitude, kind, key: nothing else")
+        self.assertEqual(first[3], "p")
+        self.assertRegex(first[4], r"^[0-9a-f]{24}$")
+        self.assertEqual(first[1], round(first[1], 5))
+        self.assertEqual(got["reading"], 0)
+
+    def test_an_index_from_before_the_map_has_every_position_read_once(self):
+        con = library.connect()
+        try:
+            with con:     # as 0.8.3 left it: towns named, no positions, the old stamp
+                con.execute("UPDATE items SET place_v=?, lat=NULL, lon=NULL", (places.fingerprint(),))
+            got = library.map_points("visible")
+            self.assertEqual((got["points"], got["reading"]), ([], 5), "says how many are still to be read")
+            while library.sync_places(limit=2):
+                pass
+            self.assertEqual(len(library.map_points("visible")["points"]), 4)
+            self.assertEqual(library.map_points("visible")["reading"], 0)
+        finally:
+            while library.sync_places(limit=50):
+                pass
+
+    def test_the_map_shows_what_the_wall_shows(self):
+        visible, hidden = section_ids("visible"), section_ids("hidden")
+        def on_map(realm, **kw):
+            return self.names([p[0] for p in library.map_points(realm, **kw)["points"]])
+        self.assertEqual(on_map("visible", section_id=visible["Trips"]), ["IMG_8002.jpg", "IMG_8001.jpg", "IMG_8004.jpg"])
+        self.assertEqual(on_map("visible", place=self.oslo), ["IMG_8002.jpg", "IMG_8003.jpg", "IMG_8001.jpg"])
+        self.assertEqual(on_map("visible", kind="video"), [])
+        self.assertEqual(len(on_map("visible", kind="photo")), 4)
+        self.assertEqual(on_map("visible", section_id=hidden["Secret"]), [], "the other wall's section: nothing")
+        self.assertEqual(on_map("hidden"), ["IMG_8006.jpg"])
+        self.assertEqual(on_map("hidden", place=self.oslo), ["IMG_8006.jpg"], "the same town, its own wall only")
+        try:      # a tag cannot pull an item across either
+            library.set_tag(self.id["IMG_8004.jpg"], "Favourites", True)
+            library.set_tag(self.id["IMG_8006.jpg"], "Favourites", True)
+            self.assertEqual(on_map("visible", tag="Favourites"), ["IMG_8004.jpg"])
+            self.assertEqual(on_map("hidden", tag="Favourites"), ["IMG_8006.jpg"])
+        finally:
+            library.set_tag(self.id["IMG_8004.jpg"], "Favourites", False)
+            library.set_tag(self.id["IMG_8006.jpg"], "Favourites", False)
+
+    # ----------------------------------------------------------------- http --
+    def test_the_hidden_walls_map_is_the_admins_alone(self):
+        with mock.patch.object(config, "MAP_URL", "http://127.0.0.1:9"):
+            visitor = self.client()
+            self.assertEqual(visitor.get("/api/map?realm=hidden").status_code, 403)
+            r = visitor.get("/api/map")
+            self.assertEqual(r.headers["Cache-Control"], "no-store", "never kept on the device")
+            points = [p[0] for p in r.get_json()["points"]]
+            self.assertEqual(len(points), 4)
+            self.assertNotIn(self.id["IMG_8006.jpg"], points)
+            secret = section_ids("hidden")["Secret"]
+            self.assertEqual(visitor.get(f"/api/map?section={secret}").get_json()["points"], [])
+            admin = self.client(ADMIN)
+            hidden = admin.get("/api/map?realm=hidden").get_json()["points"]
+            self.assertEqual([p[0] for p in hidden], [self.id["IMG_8006.jpg"]])
+            # For the admin, the Hidden wall's map is the Visible one's in every way.
+            self.assertEqual(admin.get("/api/map").get_json(), r.get_json())
+            self.assertEqual(len(hidden[0]), 5)
+            try:
+                auth.set_passwords(ADMIN, VIEWER)
+                self.assertEqual(self.client().get("/api/map").status_code, 401)
+            finally:
+                auth.set_passwords(ADMIN, None, clear_viewer=True)
+
+    def test_an_album_from_the_map_holds_only_its_own_walls_items(self):
+        every = ",".join(str(i) for i in self.id.values())
+        visitor = self.client()
+        got = visitor.get(f"/api/feed?ids={every}&order=new").get_json()
+        self.assertEqual(self.names([i["id"] for i in got["items"]]),
+                         ["IMG_8005.jpg", "IMG_8004.jpg", "IMG_8001.jpg", "IMG_8003.jpg", "IMG_8002.jpg"],
+                         "the Visible wall's, newest first, and never the Hidden one")
+        self.assertNotIn("totals", got, "the page knows how many it asked for")
+        old = visitor.get(f"/api/feed?ids={every}&order=old").get_json()["items"]
+        self.assertEqual(self.names([i["id"] for i in old])[0], "IMG_8002.jpg")
+        only = visitor.get(f"/api/feed?ids={self.id['IMG_8006.jpg']}").get_json()["items"]
+        self.assertEqual(only, [], "a Hidden item asked for by number, on the Visible wall")
+        self.assertEqual(visitor.get(f"/api/feed?realm=hidden&ids={every}").status_code, 403)
+        admin = self.client(ADMIN)
+        got = admin.get(f"/api/feed?realm=hidden&ids={every}").get_json()["items"]
+        self.assertEqual(self.names([i["id"] for i in got]), ["IMG_8006.jpg"], "and the other way round")
+        self.assertEqual(visitor.get("/api/feed?ids=12,x").status_code, 400)
+        self.assertEqual(visitor.get("/api/feed?ids=").get_json()["items"], [])
+        many = ",".join(str(n) for n in range(1, 2000))
+        self.assertEqual(len(visitor.get(f"/api/feed?ids={many}&limit=100").get_json()["items"]), 5,
+                         "a list too long is cut, never refused")
+        section = section_ids("visible")["Home"]
+        by_number = visitor.get(f"/api/feed?ids={self.id['IMG_8001.jpg']}&section={section}").get_json()["items"]
+        self.assertEqual(self.names([i["id"] for i in by_number]), ["IMG_8001.jpg"], "the numbers decide, not the section")
+
+    def test_without_a_map_set_up_there_is_none_anywhere(self):
+        with mock.patch.object(config, "MAP_URL", ""):
+            c = self.client()
+            self.assertFalse(c.get("/api/me").get_json()["map"])
+            self.assertEqual(c.get("/api/map").status_code, 404)
+            self.assertEqual(c.get("/map/styles/dark.json").status_code, 404)
+            self.assertIsNone(self.client(ADMIN).get("/api/admin/status").get_json()["map"])
+        with mock.patch.object(config, "MAP_URL", "http://127.0.0.1:9"):
+            self.assertTrue(self.client().get("/api/me").get_json()["map"])
+        for value, expected in (("http://10.0.0.5:8100/", "http://10.0.0.5:8100"), ("ftp://x", ""),
+                                ("not an address", ""), ("", ""), ("https://maps.example ", "https://maps.example")):
+            self.assertEqual(config._map_url(value), expected, value)
+
+    def test_the_relay_passes_on_map_paths_only_and_nothing_of_the_visitor(self):
+        fake = FakeMapServer()
+        self.addCleanup(fake.close)
+        tile = gzip.compress(b"\x1a\x02tile")
+        fake.answers = {
+            "/styles/dark.json": (200, {"Content-Type": "application/json", "ETag": '"s1"',
+                                        "Cache-Control": "public, max-age=86400"}, b'{"version": 8}'),
+            "/tiles/osm/3/4/2.mvt": (200, {"Content-Type": "application/vnd.mapbox-vector-tile",
+                                           "Content-Encoding": "gzip", "X-Secret": "kept back",
+                                           "Cache-Control": "public, max-age=31536000, immutable"}, tile),
+            "/tiles/osm/3/4/3.mvt": (204, {}, b""),
+            "/fonts/Noto Sans Regular,Noto Sans Medium/0-255.pbf": (200, {"Content-Type": "application/x-protobuf"}, b"glyphs"),
+        }
+        with mock.patch.object(config, "MAP_URL", fake.url):
+            c = self.client(ADMIN)                       # a visitor with a sign-in cookie
+            r = c.get("/map/styles/dark.json", headers={"Accept-Encoding": "identity"})
+            self.assertEqual((r.status_code, r.get_data()), (200, b'{"version": 8}'))
+            self.assertEqual(r.headers["Cache-Control"], "public, max-age=86400")
+            path, headers = fake.asked[-1]
+            self.assertEqual(path, "/styles/dark.json")
+            self.assertNotIn("cookie", headers, "the visitor's sign-in stays here")
+            self.assertNotIn("authorization", headers)
+            self.assertEqual(headers["x-forwarded-prefix"], "/map", "so the style's addresses come back here")
+            self.assertEqual(headers["x-forwarded-proto"], "http")
+            self.assertEqual(headers["x-forwarded-host"], "localhost")
+            # A tile: its version passed on and nothing else; gzip kept for a browser that takes it.
+            r = c.get("/map/tiles/osm/3/4/2.mvt?v=20261218&who=me", headers={"Accept-Encoding": "gzip"})
+            self.assertEqual(fake.asked[-1][0], "/tiles/osm/3/4/2.mvt?v=20261218")
+            self.assertEqual((r.headers["Content-Encoding"], r.get_data()), ("gzip", tile))
+            self.assertNotIn("X-Secret", r.headers, "only the headers a map needs come back")
+            r = c.get("/map/tiles/osm/3/4/2.mvt?v=nonsense")
+            self.assertEqual(fake.asked[-1][0], "/tiles/osm/3/4/2.mvt")
+            self.assertEqual(r.get_data(), gzip.decompress(tile), "unpacked for one that does not")
+            self.assertNotIn("Content-Encoding", r.headers)
+            self.assertEqual(c.get("/map/tiles/osm/3/4/3.mvt").status_code, 204, "an empty tile stays empty")
+            self.assertEqual(r.headers["Content-Type"], "application/vnd.mapbox-vector-tile")
+            # What each address is, Waterfall says itself: a map server that sends a
+            # page, or packing nobody asked for, is not passed on as one.
+            fake.answers["/styles/light.json"] = (200, {"Content-Type": "text/html"}, b"<script>alert(1)</script>")
+            r = c.get("/map/styles/light.json")
+            self.assertEqual((r.status_code, r.mimetype), (200, "application/json"))
+            self.assertEqual(r.headers["X-Content-Type-Options"], "nosniff")
+            self.assertNotIn("Content-Security-Policy", r.headers, "never treated as a page")
+            fake.answers["/sprites/dark.png"] = (200, {"Content-Type": "image/png", "Content-Encoding": "br"}, b"x")
+            self.assertEqual(c.get("/map/sprites/dark.png").status_code, 502)
+            fake.answers["/sprites/dark.json"] = (200, {"Content-Encoding": "gzip"}, b"not gzip at all")
+            self.assertEqual(c.get("/map/sprites/dark.json").status_code, 502)
+            self.assertEqual(c.get("/map/fonts/Noto Sans Regular,Noto Sans Medium/0-255.pbf").get_data(), b"glyphs")
+            self.assertEqual(c.get("/map/fonts/Noto Sans Bold/0-255.pbf").status_code, 404, "not on the map: 404")
+            # Revalidation goes through.
+            r = c.get("/map/styles/dark.json", headers={"If-None-Match": '"s1"'})
+            self.assertEqual(r.status_code, 304)
+            # Nothing but the map's own paths, and nothing but reading them.
+            asked = len(fake.asked)
+            for path in ("/map/healthz", "/map/lib/maplibre-gl-6.22.0/maplibre-gl.mjs", "/map/areas.geojson",
+                         "/map/tiles/osm/1/2/3.png", "/map/styles/white.json", "/map/", "/map/sprites/x.png",
+                         "/map/fonts/..%2F..%2Fetc/0-255.pbf", "/map/tiles/osm/1/2/3.mvt/extra"):
+                self.assertEqual(c.get(path).status_code, 404, path)
+            self.assertEqual(c.post("/map/styles/dark.json", headers={"X-Waterfall": "1"}).status_code, 405)
+            self.assertEqual(len(fake.asked), asked, "none of those reached the map server")
+            try:
+                auth.set_passwords(ADMIN, VIEWER)
+                self.assertEqual(self.client().get("/map/styles/dark.json").status_code, 401,
+                                 "behind the same password as the wall")
+            finally:
+                auth.set_passwords(ADMIN, None, clear_viewer=True)
+            self.assertEqual(len(fake.asked), asked)
+
+    def test_a_map_server_that_is_off_costs_one_wait(self):
+        with mock.patch.object(config, "MAP_URL", nobody_listening()):
+            c = self.client()
+            self.assertEqual(c.get("/map/styles/dark.json").status_code, 502)
+            self.assertGreater(self.web._map_down["until"], time.time(), "and the relay rests")
+            started = time.monotonic()
+            self.assertEqual(c.get("/map/tiles/osm/1/1/1.mvt").status_code, 502)
+            self.assertLess(time.monotonic() - started, 1, "said at once, not after another wait")
+
+    def test_the_admin_sees_whether_the_map_answers(self):
+        fake = FakeMapServer()
+        self.addCleanup(fake.close)
+        fake.answers = {"/healthz": (200, {"Content-Type": "application/json"},
+                                     b'{"ok": true, "build": "20261218", "error": null}')}
+        admin = self.client(ADMIN)
+        with mock.patch.object(config, "MAP_URL", fake.url):
+            got = admin.get("/api/admin/status").get_json()["map"]
+            self.assertEqual((got["ok"], got["build"], got["address"]), (True, "20261218", fake.url))
+            fake.answers = {}
+            self.assertTrue(admin.get("/api/admin/status").get_json()["map"]["ok"], "asked at most once a minute")
+            self.web._map_seen.update(at=0.0)
+            got = admin.get("/api/admin/status").get_json()["map"]
+            self.assertFalse(got["ok"])
+            self.assertIn("404", got["error"])
+        with mock.patch.object(config, "MAP_URL", nobody_listening()):
+            self.web._map_seen.update(at=0.0, value=None)
+            got = admin.get("/api/admin/status").get_json()["map"]
+            self.assertFalse(got["ok"])
+            self.assertIn("not reachable", got["error"])
+        self.assertEqual(self.client().get("/api/admin/status").status_code, 403, "the admin's alone")
+
+    # ------------------------------------------------------------- the page --
+    def test_the_page_may_draw_the_map_and_still_nothing_from_elsewhere(self):
+        r = self.client().get("/")
+        policy = r.headers["Content-Security-Policy"]
+        self.assertIn("img-src 'self' data: blob:", policy, "MapLibre draws its symbols from blob: images")
+        self.assertNotRegex(policy, r"https?:|\*", "no other site, ever")
+        page = r.get_data(as_text=True)
+        self.assertRegex(page, r'<button id="open-map"[^>]*\bhidden\b', "hidden until the server says there is a map")
+        self.assertIn('id="map-view" hidden', page)
+        js = self.client().get("/static/app.js").get_data(as_text=True)
+        self.assertNotIn("maps.apple.com", js)
+        self.assertNotRegex(js, r"https?://", "no address anywhere else")
+        section = js[js.index("// ------------------------------------------------------------------ map --"):
+                     js.index("// ------------------------------------------------- settings and admin --")]
+        for never in ("localStorage", "sessionStorage", "hash:", "indexedDB", "caches."):
+            self.assertNotIn(never, section, f"nothing of the map is kept on the device ({never})")
+        self.assertIn("style: '/map/styles/dark.json'", section)
+        self.assertIn("const MAP_LIB = '/static/vendor/maplibre/';", section)
+        self.assertIn("api('/api/map?' + wallQuery())", section, "the wall's own question")
+        # Whatever changes or takes away the wall closes the map first.
+        for name in ("function setSection(", "async function setTag(", "function setCity(", "function showGate("):
+            body = js[js.index(name):]
+            body = body[:body.index("\n  }\n")]
+            self.assertIn("closeMap();", body, name)
+        realm = js[js.index("async function setRealm("):]
+        realm = realm[:realm.index("\n  }\n")]
+        self.assertLess(realm.index("closeMap('wall')"), realm.index("keepPlace()"))
+        self.assertIn("if (!$('sheet').hidden) return closeSheet();\n    if (state.viewing) return closeViewer();\n    closeMap('all');", js,
+                      "Back: the sheet, then the viewer, then the map")
+
+    def test_the_map_library_is_maplibre_as_released(self):
+        folder = os.path.join(os.path.dirname(os.path.abspath(library.__file__)), "static", "vendor", "maplibre")
+        expected = {   # MapLibre GL JS 6.22.0, from the npm package checked against its published sha512
+            "LICENSE.txt": "ee5fc05a0677eaf69601d2c7db0d9ecd6cc27c3abc1d0733bc9ed34707cf8ef2",
+            "maplibre-gl-worker.mjs": "14531afed0d916ee11ae33d6be255a0ed815e705f4215cf7bf742c871290f850",
+            "maplibre-gl.css": "6ab12996c35314b14b2d5fdb0a151bc40c20a94a3b8ef02128c8e82202ce6cf2",
+            "maplibre-gl.mjs": "69aabd76b8f12c0ea23ad7baa1aa2450bf03779260c27cec184c17db25468dbc",
+        }
+        self.assertEqual(sorted(os.listdir(folder)), sorted(expected))
+        for name, digest in expected.items():
+            with open(os.path.join(folder, name), "rb") as f:
+                self.assertEqual(hashlib.sha256(f.read()).hexdigest(), digest, name)
+        c = self.client()
+        for name in ("maplibre-gl.mjs", "maplibre-gl-worker.mjs"):
+            r = c.get(f"/static/vendor/maplibre/{name}")
+            self.assertEqual(r.status_code, 200)
+            self.assertIn(r.mimetype, ("text/javascript", "application/javascript"),
+                          "a module is refused under any other type")
+            r.close()
+        # A new copy of the library is a new build of the page, or a phone could
+        # run one version's library with another's worker. Its date is only made
+        # to look newer: inside the image the tests may not touch its files.
+        before = self.web._asset_version()
+        real = os.path.getmtime
+        def newer(path):
+            return real(path) + (1e6 if path.endswith(os.path.join("maplibre", "maplibre-gl.css")) else 0)
+        with mock.patch("os.path.getmtime", newer):
+            self.assertNotEqual(self.web._asset_version(), before)
 
 
 class TestLivePhotos(unittest.TestCase):

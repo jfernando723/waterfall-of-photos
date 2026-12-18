@@ -29,11 +29,13 @@ import shutil
 import signal
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 
 from flask import Flask, abort, jsonify, make_response, render_template, request, send_file
 
-from . import PIPELINE, __version__, auth, config, dav, library, media, places, uploads
+from . import PIPELINE, __version__, auth, config, dav, library, media, uploads
 from .worker import worker
 
 app = Flask(__name__)
@@ -47,8 +49,10 @@ app.config["MAX_CONTENT_LENGTH"] = MAX_BODY
 
 # What the one page may load: its own files, and the tiny blurred placeholders
 # that travel inside the feed as data. Nothing from anywhere else, no inline
-# script, and no other site may put this one in a frame.
-CSP = ("default-src 'self'; img-src 'self' data:; media-src 'self' blob:; "
+# script, and no other site may put this one in a frame. The map's library
+# draws its symbols from images it makes itself (blob:); the map itself comes
+# through the page's own address (/map/, relayed below), never from another.
+CSP = ("default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
        "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 
 YEAR = 31536000
@@ -123,11 +127,14 @@ def _set_cookie(response, token: str | None):
 # -------------------------------------------------------------------- shell --
 
 def _asset_version() -> str:
-    """Changes whenever a static file does, so a phone never runs stale code."""
+    """Changes whenever a static file does, so a phone never runs stale code.
+    The folders inside too: the map's library is one of them, and its parts
+    must never be one version's and another's."""
     newest = 0.0
     static = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
-    for name in os.listdir(static):
-        newest = max(newest, os.path.getmtime(os.path.join(static, name)))
+    for folder, _, names in os.walk(static):
+        for name in names:
+            newest = max(newest, os.path.getmtime(os.path.join(folder, name)))
     return f"{__version__}-{int(newest)}"
 
 
@@ -198,6 +205,7 @@ def me():
     have = role()
     return jsonify(configured=auth.is_configured(), role=have, admin=have == "admin",
                    has_viewer=auth.has_viewer(), version=__version__, pipeline=PIPELINE,
+                   map=bool(config.MAP_URL),
                    build=_asset_version(),
                    simulated=config.SIMULATE_LINK or None, admin_idle=config.ADMIN_IDLE,
                    admin_left=auth.admin_seconds_left(request.cookies.get(auth.COOKIE)))
@@ -255,10 +263,150 @@ def api_sections():
 def api_feed():
     args = request.args
     limit = max(1, min(args.get("limit", 40, type=int), 100))
+    place = args.get("place") or None
+    ids = _ids(args.get("ids"))
+    offset = max(0, args.get("offset", 0, type=int))
     items = library.feed(_realm(), args.get("section", type=int), args.get("order", "shuffle"),
-                         args.get("seed", 1, type=int), max(0, args.get("offset", 0, type=int)),
-                         limit, args.get("kind", "all"), args.get("tag") or None)
-    return jsonify(items=items, more=len(items) == limit)
+                         args.get("seed", 1, type=int), offset, limit, args.get("kind", "all"),
+                         args.get("tag") or None, place, ids)
+    out = {"items": items, "more": len(items) == limit}
+    if place and not offset:
+        out["totals"] = library.place_totals(_realm(), place)    # an album by town: how many, for its title
+    return jsonify(out)
+
+
+def _ids(text: str | None) -> list[int] | None:
+    """The photos under one marker of the map, as the page sends them, a page at a
+    time: "12,40,41". Only ever those of the wall asked for (library._wall)."""
+    if text is None:
+        return None
+    try:
+        return [int(v) for v in text.split(",") if v.strip()][:library.MAX_IDS]
+    except ValueError:
+        abort(400)
+
+
+# ---------------------------------------------------------------------- map --
+#
+# Waterfall's map (README.md, "The map"). The page draws it with MapLibre (in
+# static/vendor/maplibre) from the map server at config.MAP_URL, which answers
+# the paths in _MAP_PATH (a style, its tiles, fonts and symbols), but never asks
+# that server anything itself: everything goes through /map/ below, so the
+# page's policy stays "this address only", a phone away from home needs to
+# reach nothing but Waterfall, and the map server is told only which tiles are
+# being looked at, never anything about the photos.
+
+_MAP_PATH = re.compile(r"^(styles/(light|dark)\.json|tiles/osm\.json|tiles/osm/\d{1,2}/\d{1,6}/\d{1,6}\.mvt"
+                       r"|fonts/[A-Za-z0-9 ,\-]{1,160}/\d{1,5}-\d{1,5}\.pbf|sprites/(light|dark)(@2x)?\.(json|png))$")
+_MAP_KEEP = ("Cache-Control", "ETag", "Vary")
+# What each kind of address is, said here and never taken from the map server,
+# so that nothing it sends can be a page served from Waterfall's own address.
+_MAP_TYPES = {".json": "application/json", ".mvt": "application/vnd.mapbox-vector-tile",
+              ".pbf": "application/x-protobuf", ".png": "image/png"}
+MAP_MAX = 8 * 1024 * 1024             # no tile, style or glyph range comes near this
+MAP_REST = 20                         # seconds the relay stops asking a map server that did not answer
+_map_down = {"until": 0.0}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None                   # the map server answers itself, or not at all
+
+
+# No proxies from the environment and no redirects: only ever the address configured.
+_map_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
+@app.get("/map/<path:path>")
+@need("viewer")
+def map_relay(path: str):
+    if not config.MAP_URL or not _MAP_PATH.match(path):
+        abort(404)
+    url = f"{config.MAP_URL}/{urllib.parse.quote(path)}"
+    version = request.args.get("v", "")
+    if re.fullmatch(r"[0-9]{1,12}", version):
+        url += f"?v={version}"
+    headers = {"Accept-Encoding": "gzip", "User-Agent": f"Waterfall/{__version__}",
+               # So that every address in a style or TileJSON comes back through here.
+               "X-Forwarded-Proto": request.scheme, "X-Forwarded-Host": request.host,
+               "X-Forwarded-Prefix": "/map"}
+    if request.headers.get("If-None-Match"):
+        headers["If-None-Match"] = request.headers["If-None-Match"][:200]
+    # A map server that is off would hold one of the threads that send the
+    # photos for the whole of a wait, for every tile on the screen. After one
+    # such wait, the relay says so at once for a little while instead.
+    if time.time() < _map_down["until"]:
+        return jsonify(error="The map is not answering."), 502
+    try:
+        with _map_opener.open(urllib.request.Request(url, headers=headers), timeout=10) as upstream:
+            status, got, body = upstream.status, upstream.headers, upstream.read(MAP_MAX + 1)
+    except urllib.error.HTTPError as exc:
+        status, got, body = exc.code, exc.headers, b""
+    except (OSError, ValueError):
+        _map_down["until"] = time.time() + MAP_REST
+        return jsonify(error="The map is not answering."), 502
+    if len(body) > MAP_MAX:
+        return jsonify(error="The map sent too much."), 502
+    if status not in (200, 204, 304):
+        return jsonify(error="Not on the map."), 404 if status == 404 else 502
+    packed = (got.get("Content-Encoding") or "").strip().lower()
+    if packed not in ("", "gzip"):
+        return jsonify(error="The map sent something unreadable."), 502
+    if packed and "gzip" not in request.headers.get("Accept-Encoding", ""):
+        try:
+            body = gzip.decompress(body)
+        except (OSError, EOFError):
+            return jsonify(error="The map sent something unreadable."), 502
+        packed = ""
+    response = make_response(body, status)
+    response.headers["Content-Type"] = _MAP_TYPES[os.path.splitext(path)[1]]
+    if packed:
+        response.headers["Content-Encoding"] = packed
+    for name in _MAP_KEEP:
+        if got.get(name):
+            response.headers[name] = got[name]
+    return response
+
+
+@app.get("/api/map")
+@need("viewer")
+def api_map():
+    """Every photo and video with a position, of the wall as it is being looked at."""
+    if not config.MAP_URL:
+        return jsonify(error="No map is set up."), 404
+    args = request.args
+    return jsonify(library.map_points(_realm(), args.get("section", type=int), args.get("kind", "all"),
+                                      args.get("tag") or None, args.get("place") or None))
+
+
+_map_seen: dict = {"at": 0.0, "value": None}
+
+
+def map_status() -> dict | None:
+    """For the admin's Library list: is the map server there, and which map is it serving?
+    Asked at most once a minute."""
+    if not config.MAP_URL:
+        return None
+    now = time.time()
+    if _map_seen["value"] is not None and now - _map_seen["at"] < 60:
+        return _map_seen["value"]
+    _map_seen["at"] = now               # the menu asks every few seconds: one question at a time
+    value = {"ok": False, "address": config.MAP_URL}
+    try:
+        request_ = urllib.request.Request(f"{config.MAP_URL}/healthz", headers={"User-Agent": f"Waterfall/{__version__}"})
+        with _map_opener.open(request_, timeout=4) as r:
+            body = json.loads(r.read(65536) or b"{}")
+        value.update(ok=bool(body.get("ok")), build=body.get("build"), error=body.get("error"))
+    except urllib.error.HTTPError as exc:
+        try:
+            body = json.loads(exc.read(65536) or b"{}")
+        except ValueError:
+            body = {}
+        value.update(error=body.get("error") or f"it answered {exc.code}")
+    except (OSError, ValueError) as exc:
+        value.update(error=f"not reachable ({type(exc).__name__})")
+    _map_seen.update(at=now, value=value)
+    return value
 
 
 @app.get("/api/item/<int:item_id>")
@@ -267,11 +415,7 @@ def api_item(item_id: int):
     found = library.item(item_id, allow_hidden=role() == "admin")
     if not found:
         return jsonify(error="Not found."), 404
-    meta = found.get("meta") or {}
-    if "lat" in meta:
-        # "City, Country", from the list of towns that ships with Waterfall.
-        # No map service is asked; the position never leaves this machine.
-        found["place"] = places.nearest(meta["lat"], meta["lon"])
+    # Its town ("place") comes with it, from library.item.
     if role() == "admin":
         found["suggest"] = library.tag_suggestions(found["realm"])
     return jsonify(found)
@@ -363,7 +507,7 @@ def admin_status():
     return jsonify(counts=c, worker=w, eta_seconds=eta, failures=library.failures(),
                    storage=storage, import_port=config.DAV_PORT,
                    hardware=media.hardware_report(), keeps_originals=config.KEEP_ORIGINALS,
-                   upload_piece=uploads.PIECE,
+                   upload_piece=uploads.PIECE, map=map_status(),
                    tools={"ffmpeg": bool(config.FFMPEG), "exiftool": bool(config.EXIFTOOL),
                           "heic": media.HEIC_OK})
 

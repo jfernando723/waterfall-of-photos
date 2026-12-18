@@ -43,7 +43,9 @@ No other machine has been considered.
 | The wall | Every photo and video as a grid that never ends. Shuffle, Newest or Oldest; All, Photos or Videos. Video tiles play a few silent seconds. |
 | Sections | Each folder is a section; a folder inside a folder is a sub-section. |
 | Tags | The admin can tag an item so that it also appears in another section, without a second copy of the file. |
-| The viewer | One item per screen, one swipe per item. Pinch to zoom a photo. Videos choose their own quality from five sizes, 360p to 1440p, to suit the link. |
+| The viewer | One item per screen, one swipe per item. Pinch to zoom a photo. Videos choose their own quality from five sizes, 360p to 1440p, to suit the link. Videos start silent; once the sound button is tapped on, every video after has its sound, past any photos and under the auto-scroll, until it is tapped off. |
+| Albums by town | A photo's details name the town it was taken in, worked out on the machine itself from its GPS position, with no map service asked. Tap the town to see every photo and video taken there, from any folder and any year. |
+| The map | Only with a map server of your own (see "The map", below). A button beside the ··· menu opens a map of where the photos on the wall were taken: each a small thumbnail, and photos close together one stack showing the newest of them. Tap a stack and the map zooms in until it comes apart; tap a single photo, or a stack all taken on one spot, and it opens in the viewer, and Back returns to the map. It shows exactly what the wall shows (its section, tag or town, Photos or Videos), and the Hidden wall's map only to the admin. A photo's details have **Show on map**. Everything the map needs comes through Waterfall's own address: the phone asks no other site, and the map server learns nothing about the photos. |
 | Details | When it was taken, the nearest town and country, the camera, and the copies that exist. |
 | Removing | Not from the page: it shows and never deletes, so that it can be put in a child's hands. The admin removes things where they were copied in, through the import door. |
 | Hidden | Decided by the folder and by nothing else. There are two roots, `Visible` and `Hidden`. What is copied into `Hidden` needs the admin password from the moment it arrives. |
@@ -114,7 +116,7 @@ is made.
 ```
 git clone https://github.com/jfernando723/waterfall-of-photos.git
 cd waterfall-of-photos
-docker build -t ghcr.io/jfernando723/waterfall-of-photos:0.8.2 .
+docker build -t ghcr.io/jfernando723/waterfall-of-photos:0.9.0 .
 docker compose up -d
 ```
 
@@ -176,6 +178,25 @@ All of them go under `environment:` in `docker-compose.yml`. None is required.
 | `WATERFALL_PLACES` | `/data/places-preferred.tsv` | A file of your own place names (format in `waterfall/data/places-preferred.tsv`). |
 | `WATERFALL_DAV_LOG` | `0` | The import door always writes a line to the container's log for a request it refuses. `1` makes it write one for every request: what was asked and what was answered, never a file or folder name. For finding out why a file manager will not copy something in. |
 | `WATERFALL_PORT`, `WATERFALL_DAV_PORT` | `7275`, `7276` | The ports inside the container. To change the ports on your machine, change the left-hand numbers under `ports:` instead. |
+| `WATERFALL_MAP` | not set | The address of your map server (next section), for example `http://192.168.1.20:8100`. Not set: no map, and no map button. |
+
+### The map
+
+Waterfall draws a map only from a map server of your own, and never fetches anything from a
+map company. Given `WATERFALL_MAP`, it relays these addresses of that server at `/map/`, and
+nothing else: only reading, behind the same password as the wall, with none of the visitor's
+cookies or details passed on.
+
+| Address | What it must answer |
+|---|---|
+| `styles/dark.json` (and `styles/light.json`) | A MapLibre style; Protomaps' "dark" basemap works as it is. Its `sources`, `glyphs` and `sprite` addresses must be built from the `X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-Prefix` headers Waterfall sends, so that they lead back through Waterfall |
+| `tiles/osm.json`, `tiles/osm/{z}/{x}/{y}.mvt` | Its TileJSON (a `?v=` of digits is passed on) and vector tiles |
+| `fonts/{fontstack}/{range}.pbf`, `sprites/{dark,light}[@2x].{json,png}` | The style's lettering and symbols |
+
+The admin menu's Library list says whether the map server answers. Where each photo was
+taken is read from its own GPS when it is converted, and kept on your machine. The page that
+draws the map, MapLibre GL JS, is one of Waterfall's own files, loaded the first time the map
+opens. OpenStreetMap's data is credited on the map, as its licence requires.
 
 Build options (`docker build --build-arg NAME=value`), for the user and group the
 application runs as and which Intel drivers are included, are described at the top of
@@ -194,11 +215,12 @@ the `Dockerfile`.
 | A power cut | From 0.6.2 a full-size file is removed only once its small copies are on the disk, a record of small copies is believed only with the copies, and every finished item is checked when Waterfall starts. Tried against imitations of what a power cut leaves, never against a real one. Up to 0.6.1 a copy damaged that way stayed on the wall as a broken picture, the admin page said all was well, and copying the file in again did not mend it. |
 | Live Photos | Work on that machine when the still and its clip are copied in together. A still without its clip is just a photo; nothing in the still says that a clip ever existed. From an iPhone, Export Unmodified Original and then Choose Files carries both (above); tried against a test copy, not yet against that machine. A clip converted on its own before its still arrived stays a separate short video, even if it is sent again. Up to 0.6.2, a clip that was waiting for a still named like `IMG_0006.HEIC_compressed.JPEG` (as some exports name them) was never collected and stayed unseen; fixed in 0.6.3. |
 | Key photo | A moment of the clip is about as sharp as the still on a phone's screen and has less detail to zoom into: the clip is recorded at a fraction of the still's size (about 1920 × 1440 against 4032 × 3024 or more), which is as true of Photos on an iPhone. Measured with generated pictures, not a real phone's. A Live Photo converted before 0.7.0 kept only the small copy of its clip, 1080 on its short side and compressed a second time, so a key photo cut from it is softer; copying the still and its clip in again keeps the clip. Tried in Chrome; not yet on an iPhone. |
-| Auto-scroll | Tried in Chrome and Firefox on a computer only. A phone locks its screen when nobody touches it; over `https` the page asks the browser to keep it on, but a NAS at home is usually reached over plain `http`, where a page may not, so a tiny blank video plays out of sight while it runs (a playing video keeps a phone's screen on). Whether that still works on current iPhones is not known; if the screen locks, turn Auto-Lock off while it runs. A phone may also start a video the page moved to without its sound. A video fetched whole is played from memory; Chrome and Safari's engine on a computer do that, and a phone that will not falls back to fetching it as it plays. |
+| Auto-scroll | Tried in Chrome and Firefox on a computer only. A phone locks its screen when nobody touches it; over `https` the page asks the browser to keep it on, but a NAS at home is usually reached over plain `http`, where a page may not, so a tiny blank video plays out of sight while it runs (a playing video keeps a phone's screen on). Whether that still works on current iPhones is not known; if the screen locks, turn Auto-Lock off while it runs. Since 0.8.3 a video the page moves to keeps the sound button's choice on an iPhone too, checked in Safari's engine on a Mac held to the iPhone's rule, not yet on an iPhone. A video fetched whole is played from memory; Chrome and Safari's engine on a computer do that, and a phone that will not falls back to fetching it as it plays. |
 | Leaving the Hidden wall | The page puts the Visible wall back the moment it is told it is hidden, which a home-screen page on an iPhone is told when it goes to the background. Tried in Chrome by telling the page so; not yet on an iPhone. What no page can change: a phone keeps its own picture of the screen as it was left, for its list of open apps, so the Hidden wall can show there, and for a moment as the page opens again, until the page draws the Visible one. |
 | The Intel video chip | Seen working once: on first start the admin page reported that it decodes and resizes on the chip (VAAPI). At start-up Waterfall converts a test clip through each driver and uses one only if the picture matches the software result; otherwise it converts in software and says so. No real video has been converted with it yet. |
 | Speed | Converting 4K phone video in software is slow: on the DS920+, estimated at fourteen to twenty-one times the length of the video. An estimate, not a measurement. |
 | Any other machine | Not considered. The memory ceiling, the video chip, the user and group numbers and the install steps are all the DS920+'s. |
+| The map | Tried in Chrome on a computer, at a phone's size and a computer's, against one map server on a home network. Safari's engine (on a Mac) loaded it but was never seen drawing it; not tried on a phone. |
 | Place names | The list is GeoNames' places of 500 people or more, plus every named village in Sierra Leone and in Chad, plus a short hand-made list of names in Sierra Leone. Those are the places it was made for. Anywhere else, somewhere too small for the list is named for the nearest town on it within 120 km, or not at all. `scripts/make-places.py` rebuilds the list for other countries. |
 | Browsers | Made for Safari on an iPhone. On a computer it has been tried in Firefox, Safari and Chrome on one Mac. Until 0.6.2, two fingers on a trackpad in Firefox would not scroll the settings sheet (the wall behind it moved instead) or move the viewer on. On that machine, on 0.6.2, the sheet in Firefox would not scroll right after the admin password was given, until the page was reloaded; that was never reproduced elsewhere, and since 0.6.3 the sheet is opened afresh after the password, as a reload would. |
 | Upgrades | No upgrade between versions has ever been tested with a library in it. |
@@ -228,4 +250,6 @@ programs (ffmpeg, x264, x265). `THIRD-PARTY-NOTICES.md` lists them and says wher
 source of each is.
 
 Place names come from [GeoNames](https://www.geonames.org/), licensed
-[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The map is drawn with
+[MapLibre GL JS](https://maplibre.org/) (BSD-3-Clause), included in `waterfall/static/vendor/maplibre/`
+with its licence; the map itself, from your own map server, is © OpenStreetMap contributors.

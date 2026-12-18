@@ -199,6 +199,55 @@ input[type="password"], input[type="text"] {
                  background: rgba(255, 255, 255, 0.25); }
 #scrub-fill { position: absolute; left: 0; bottom: 4px; height: 3px; width: 0; background: var(--text); }
 
+/* ------------------------------------------------------------------- map -- */
+/* Over the wall, which is set aside meanwhile; under the viewer and the sheets. */
+#map-view { position: fixed; inset: 0; z-index: 18; background: var(--bg); }
+#map { position: absolute; inset: 0; }
+body.mapping { overflow: hidden; }
+body.mapping #wall { display: none; }
+#map-view .top-left { z-index: 3; }
+/* What the map shows, on two short lines: which wall and what of it, and how
+   many are on the map. */
+.map-head { position: absolute; z-index: 3; top: calc(10px + var(--safe-top)); left: 64px; right: 12px;
+            display: flex; justify-content: center; pointer-events: none; }
+.map-head > div { min-width: 0; max-width: 100%; padding: 5px 14px 6px; border-radius: 16px; text-align: center;
+                  background: rgba(20, 20, 24, 0.72);
+                  -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); }
+.map-head p { margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.map-name { display: flex; align-items: center; justify-content: center; gap: 6px;
+            font-size: 14px; font-weight: 650; }
+#map-title { overflow: hidden; text-overflow: ellipsis; }
+#map-count { font-size: 12px; }
+/* The Hidden wall's map must never be mistaken for the ordinary one. */
+#map-view.is-hidden .map-head > div { box-shadow: inset 0 0 0 2px var(--accent); }
+.map-note { position: absolute; z-index: 3; left: 50%; top: 42%; transform: translate(-50%, -50%);
+            width: max-content; max-width: calc(100% - 48px); margin: 0; padding: 10px 14px; border-radius: 12px;
+            text-align: center; font-size: 14px; background: rgba(20, 20, 24, 0.85); pointer-events: none; }
+/* MapLibre places and moves each pin by its transform: nothing here may set one
+   on the pin itself, only on what is inside it. */
+.pin { width: 44px; height: 44px; z-index: 1; }
+.pin > span { position: absolute; inset: 0; border-radius: 8px; }
+.pin .card, .pin .face { border: 2px solid #f3f3f5; box-shadow: 0 1px 6px rgba(0, 0, 0, 0.55); }
+.pin .card { background: #4b4b55; }
+.pin .card:first-child { transform: translate(7px, -7px) rotate(8deg); }
+.pin .card + .card { transform: translate(3.5px, -3.5px) rotate(4deg); }
+.pin .face { overflow: hidden; background: var(--raised); }
+.pin .face img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.pin .count { inset: auto; top: -11px; right: -13px; min-width: 22px; height: 22px; padding: 0 6px;
+              border-radius: 11px; background: var(--accent); color: #000; font-size: 12px; font-weight: 700;
+              line-height: 22px; text-align: center; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5); }
+.pin .play { inset: auto; left: 6px; bottom: 6px; width: 0; height: 0; border-radius: 0;
+             border-style: solid; border-width: 6px 0 6px 10px;
+             border-color: transparent transparent transparent #fff;
+             filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.9)); }
+.halo { width: 76px; height: 76px; z-index: 0; pointer-events: none; }
+.halo span { position: absolute; inset: 0; border-radius: 50%; border: 3px solid var(--accent);
+             box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.35); animation: halo 1.6s ease-in-out infinite; }
+@keyframes halo { 50% { transform: scale(0.82); opacity: 0.55; } }
+/* The map's credit, "© OpenStreetMap", in the dark and clear of the home bar. */
+#map-view .maplibregl-ctrl-bottom-right { bottom: var(--safe-bottom); }
+#map-view .maplibregl-ctrl-attrib { background: rgba(11, 11, 13, 0.62); color: var(--muted); font-size: 11px; }
+
 /* ---------------------------------------------------------------- sheets -- */
 #backdrop { position: fixed; inset: 0; z-index: 30; background: rgba(0, 0, 0, 0.55); }
 .sheet { position: fixed; left: 0; right: 0; bottom: 0; z-index: 31; max-height: 86dvh;
@@ -224,6 +273,11 @@ input[type="password"], input[type="text"] {
 .rows dt { flex: none; width: 86px; color: var(--muted); font-size: 14px; }
 .rows dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .rows a, .linkish { color: var(--accent); text-decoration: none; text-align: left; }
+/* Where an item was taken, under its name: its town (a tap opens the album of
+   that town) and, where there is a map, the spot on it. */
+.sheet .where { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 18px; margin: -6px 0 10px; }
+.sheet .where .linkish { padding: 4px 0; font-size: 15px; }
+.sheet .where .on-map { color: var(--muted); }
 
 .section-row { display: flex; align-items: center; gap: 12px; width: 100%; padding: 7px 0;
                text-align: left; }

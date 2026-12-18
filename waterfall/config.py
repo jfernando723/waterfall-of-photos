@@ -118,6 +118,18 @@ VAAPI_DEVICE = os.environ.get("WATERFALL_VAAPI_DEVICE", "/dev/dri/renderD128")
 # the same format as waterfall/data/places-preferred.tsv.
 PLACES_FILE = os.environ.get("WATERFALL_PLACES") or os.path.join(DATA_DIR, "places-preferred.tsv")
 
+
+def _map_url(value: str) -> str:
+    value = value.strip().rstrip("/")
+    return value if value.startswith(("http://", "https://")) and " " not in value else ""
+
+
+# The map (README.md, "The map"): the address of a map server that answers styles/, tiles/,
+# fonts/ and sprites/ under it (app.py, _MAP_PATH). Waterfall relays it at /map/, so a phone
+# only ever talks to Waterfall and the map server learns nothing about the photos. Empty, or
+# not an http(s) address: no map, and no map button.
+MAP_URL = _map_url(os.environ.get("WATERFALL_MAP", ""))
+
 DB_PATH = os.path.join(DATA_DIR, "waterfall.db")
 DERIV_DIR = os.path.join(DATA_DIR, "d")
 

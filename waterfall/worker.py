@@ -136,12 +136,19 @@ class Worker:
                     library.collect_garbage()
                     library.sweep_partials()
 
+        # The town of each finished item, for the albums by town (library.
+        # sync_places): a batch each time round, so neither that nor converting
+        # waits long for the other, and all of it while there is nothing to convert.
+        named = library.sync_places()
+
         todo = library.pending()
         if not todo and self._check_when_idle:
             self._check_when_idle = False
             self._verify(again=True)
             return                      # whatever it found damaged is waiting now
         if not todo:
+            if named:
+                return                  # more to name, perhaps: round again at once
             self._set(phase="idle", current=None, fraction=0.0)
             self._wake.wait(RESCAN_EVERY)
             self._wake.clear()
